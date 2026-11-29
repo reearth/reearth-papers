@@ -82,6 +82,21 @@ test("an absent tile is a 204 and is not kept", async (t) => {
   }
 });
 
+test("a release that left the bucket is replaced even when its header is at the edge", async (t) => {
+  const objects = new Map([[archiveUrl(OLD), release(1)]]);
+  const bucket = bucketFetch(objects);
+  const colo = await edge(bucket);
+  t.after(() => colo.close());
+  await read(await colo.isolate(), T1); // OLD's header and directories are now at the edge
+
+  objects.delete(archiveUrl(OLD));
+  objects.set(archiveUrl(NEW), release(2));
+  // A new isolate within the hour still resolves OLD from the edge, and
+  // only the tile's own bytes are left to read from the bucket.
+  const next = await read(await colo.isolate(), T2);
+  assert.deepEqual([next.status, next.release, next.body], [200, NEW, [2, 2]]);
+});
+
 test("server-timing's header span does not include the tile cache lookup", async (t) => {
   const colo = await edge(bucketFetch(new Map([[archiveUrl(OLD), release(1)]])));
   t.after(() => colo.close());

@@ -30,6 +30,7 @@ import { attributionOf } from "./credits.js";
 import { FetchSource, PMTiles } from "pmtiles";
 
 import {
+  ArchiveGone,
   ArchiveSource,
   RELEASE_CACHE_KEY,
   serveCachedTile,
@@ -292,44 +293,75 @@ async function currentRelease(): Promise<string> {
  *  isolate was most of the wait for a tile the edge already held. A new
  *  release can therefore take two TTLs to reach a colo. */
 async function sharedNewestRelease(): Promise<string | null> {
-  const cache = caches.default;
-  const hit = await cache.match(RELEASE_CACHE_KEY);
+  const hit = await caches.default.match(RELEASE_CACHE_KEY);
   if (hit) return hit.text();
   const newest = await newestRelease();
-  if (newest) {
-    const headers = { "cache-control": `public, max-age=${RELEASE_TTL_MS / 1000}` };
-    await cache
-      .put(RELEASE_CACHE_KEY, new Response(newest, { headers }))
-      .catch((e) => console.warn(`overture: release cache write failed (${String(e)})`));
-  }
+  if (newest) await shareRelease(newest);
   return newest;
 }
 
-/** The archive to serve `theme` from, and the release it came from.
- *
- *  The header read lives here rather than in the caller because it is
- *  what catches a release that went away underneath us: one that has
- *  rolled out of the bucket answers the directory range request with a
- *  404, which the pmtiles library raises. That can only happen on a
- *  cached answer old enough to have expired upstream but not here, so
- *  re-listing once is the whole recovery. */
-async function resolveArchive(
+async function shareRelease(release: string): Promise<void> {
+  const headers = { "cache-control": `public, max-age=${RELEASE_TTL_MS / 1000}` };
+  await caches.default
+    .put(RELEASE_CACHE_KEY, new Response(release, { headers }))
+    .catch((e) => console.warn(`overture: release cache write failed (${String(e)})`));
+}
+
+/** A release that has gone from the bucket shows up as a 404 on whichever
+ *  read of its archive first misses every cache: the header, a directory
+ *  or the tile. The listing that named it may be an hour old in this
+ *  isolate and another hour at the edge, so list the bucket itself once. */
+async function replaceGoneRelease(gone: string): Promise<string | null> {
+  const fresh = await newestRelease();
+  if (!fresh || fresh === gone) return null;
+  resolved = { release: fresh, at: Date.now() };
+  return fresh;
+}
+
+/** The answer for one tile from one release's archive. Throws
+ *  `ArchiveGone` if the release is no longer in the bucket. */
+async function readTile(
   theme: string,
   release: string,
-): Promise<{ archive: Archive; release: string }> {
+  match: { z: number; x: number; y: number },
+): Promise<Response> {
   const archive = getArchive(release, theme);
-  try {
-    await archive.pmtiles.getHeader();
-    return { archive, release };
-  } catch (e) {
-    const fresh = await newestRelease();
-    if (!fresh || fresh === release) throw e;
-    resolved = { release: fresh, at: Date.now() };
-    const alt = getArchive(fresh, theme);
-    await alt.pmtiles.getHeader(); // if this fails too, the failure is real
-    console.warn(`overture: ${release} unreadable (${String(e)}); serving ${fresh}`);
-    return { archive: alt, release: fresh };
+  const t1 = Date.now();
+  const header = await archive.pmtiles.getHeader();
+  if (match.z < header.minZoom || match.z > header.maxZoom) {
+    return new Response("zoom out of range", { status: 404 });
   }
+  const t2 = Date.now();
+
+  const signal = new AbortController().signal;
+  const tile = await archive.pmtiles.getZxy(match.z, match.x, match.y, signal);
+  const t3 = Date.now();
+  const tileMs = archive.source.tileReadMs(signal);
+  // `header` is the header and root directory read, `dir` the leaf
+  // directory reads, `tile` the tile's own bytes.
+  const timing = `header;dur=${t2 - t1}, dir;dur=${t3 - t2 - tileMs}, tile;dur=${tileMs}`;
+
+  // 204 (not 404) for an absent tile: MapLibre's vector source treats it
+  // as a successful empty tile, correct for sparse coverage. Same
+  // rationale as pmtiles.ts / naturalearth_vector.ts. Not kept: with the
+  // directories at the edge, answering it again costs no bucket read.
+  if (!tile) return new Response(null, { status: 204, headers: { "server-timing": timing } });
+
+  // The archives are gzip-compressed, but `getZxy` returns
+  // already-decompressed bytes (it consults the header's tileCompression
+  // internally). Send raw with no Content-Encoding — see pmtiles.ts.
+  return new Response(tile.data, {
+    headers: {
+      "content-type": "application/vnd.mapbox-vector-tile",
+      "cache-control": TILE_CACHE_CONTROL,
+      // Which release actually served this tile. Nothing pins it, so
+      // this is the only way to see from outside what the routes are
+      // currently reading.
+      "x-overture-release": release,
+      "x-attribution": headerSafeHtml(OVERTURE_ATTRIBUTION),
+      "server-timing": timing,
+    },
+  });
 }
 
 export async function handleOvertureTile(
@@ -343,51 +375,23 @@ export async function handleOvertureTile(
   const listed = await currentRelease();
   const tr = Date.now();
   // Keyed on the release this isolate resolved. If that release has gone
-  // and `resolveArchive` falls over to a newer one, the answer is stored
-  // under the old key, which only an isolate still resolving the old
-  // release looks up, and that isolate would fall over to the same answer.
+  // and the answer comes from a newer one, it is stored under the old key,
+  // which only an isolate still resolving the old release looks up, and
+  // that isolate would fall over to the same answer.
   const key = tileCacheKey({ theme, release: listed, ...match });
   const response = await serveCachedTile(caches.default, ctx, key, async () => {
-    const tp = Date.now();
-    const { archive, release } = await resolveArchive(theme, listed);
-    const t1 = Date.now();
-    const header = await archive.pmtiles.getHeader();
-    if (match.z < header.minZoom || match.z > header.maxZoom) {
-      return new Response("zoom out of range", { status: 404 });
+    try {
+      return await readTile(theme, listed, match);
+    } catch (e) {
+      if (!(e instanceof ArchiveGone)) throw e;
+      const fresh = await replaceGoneRelease(listed);
+      if (!fresh) throw e;
+      console.warn(`overture: ${listed} unreadable (${e.message}); serving ${fresh}`);
+      return readTile(theme, fresh, match); // if this fails too, the failure is real
     }
-
-    const signal = new AbortController().signal;
-    const tile = await archive.pmtiles.getZxy(match.z, match.x, match.y, signal);
-    const t2 = Date.now();
-    const tileMs = archive.source.tileReadMs(signal);
-    // `header` is the header and root directory read, `dir` the leaf
-    // directory reads, `tile` the tile's own bytes.
-    const timing = `header;dur=${t1 - tp}, dir;dur=${t2 - t1 - tileMs}, tile;dur=${tileMs}`;
-
-    // 204 (not 404) for an absent tile: MapLibre's vector source treats it
-    // as a successful empty tile, correct for sparse coverage. Same
-    // rationale as pmtiles.ts / naturalearth_vector.ts. Not kept: with the
-    // directories at the edge, answering it again costs no bucket read.
-    if (!tile) return new Response(null, { status: 204, headers: { "server-timing": timing } });
-
-    // The archives are gzip-compressed, but `getZxy` returns
-    // already-decompressed bytes (it consults the header's tileCompression
-    // internally). Send raw with no Content-Encoding — see pmtiles.ts.
-    return new Response(tile.data, {
-      headers: {
-        "content-type": "application/vnd.mapbox-vector-tile",
-        "cache-control": TILE_CACHE_CONTROL,
-        // Which release actually served this tile. Nothing pins it, so
-        // this is the only way to see from outside what the routes are
-        // currently reading.
-        "x-overture-release": release,
-        "x-attribution": headerSafeHtml(OVERTURE_ATTRIBUTION),
-        "server-timing": timing,
-      },
-    });
   });
 
-  // `release` is the bucket listing; the rest is the produce step's, and
+  // `release` is the release lookup; the rest is the produce step's, and
   // absent on a hit.
   const produced = response.headers.get("server-timing");
   response.headers.set(

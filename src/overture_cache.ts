@@ -57,6 +57,10 @@ function rangeCacheKey(archiveUrl: string, offset: number, length: number, etag?
   return new Request(`${CACHE_ORIGIN}/range/${host}${pathname}/${version}/${offset}-${length}`);
 }
 
+/** The bucket answered 404 or 403 for a read of an archive: its release
+ *  has rolled out of the bucket. */
+export class ArchiveGone extends Error {}
+
 /** The answer for `key` from the edge, or `produce`'s, kept for next time
  *  if it is a tile.
  *
@@ -191,6 +195,9 @@ export class ArchiveSource implements Source {
         await Promise.all(
           [...this.#unversionedKeys].map((url) => this.#cache.delete(url).catch(() => false)),
         );
+      } else if (e instanceof Error && /^Bad response code: 40[34]$/.test(e.message)) {
+        // FetchSource's only report of the status.
+        throw new ArchiveGone(`${this.getKey()}: ${e.message}`, { cause: e });
       }
       throw e;
     }
