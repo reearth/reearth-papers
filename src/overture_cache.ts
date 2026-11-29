@@ -1,26 +1,31 @@
 // The edge cache in front of the Overture routes (see src/overture.ts).
 //
 // Overture's archives sit in one US-west bucket, and every read of one is a
-// Range GET across the Pacific or the Atlantic for most of our users: a
-// cold tile measured 1 to 3 seconds from Japan, most of it the bucket. A
-// release never changes once published, so everything read from it can be
-// kept for as long as the release is served. The release is part of every
-// key, so a new one starts a fresh namespace and nothing is ever purged.
+// Range GET across the Pacific or the Atlantic for most of our users, slow
+// enough to dominate a tile (CONTRIBUTING.md section 9 has the numbers).
+// Tile answers are keyed on the release, and archive ranges on the
+// archive's ETag, so a new release or a rewritten archive starts a fresh
+// namespace and nothing is ever purged.
 //
-// Keys are built from what the server resolved, never from the request:
-// no query string, header or cookie reaches them, so a caller can neither
-// split the cache nor plant an entry in it.
+// Keys are built from what the server resolved or the bucket answered,
+// never from the request: no query string, header or cookie reaches them,
+// so a caller can neither split the cache nor plant an entry in it.
 
-import type { RangeResponse, Source } from "pmtiles";
+import { EtagMismatch, type RangeResponse, type Source } from "pmtiles";
 
 /** Never fetched; the Cache API only needs a URL to file entries under.
  *  On our own hostname so the entries sit in this worker's zone. */
 const CACHE_ORIGIN = "https://papers.reearth.land/__cache/overture/v1";
 
-/** How long the edge keeps a tile or a directory. Anything read from a
- *  release is valid for as long as that release is served, which is about
- *  a month, so the bound is the edge's own eviction more than this. */
+/** How long the edge keeps a tile, or an archive range keyed on its ETag.
+ *  Either is valid for as long as its release is served, which is about a
+ *  month, so the bound is the edge's own eviction more than this. */
 const EDGE_TTL_S = 30 * 24 * 60 * 60;
+
+/** How long the edge keeps a range read before the archive's ETag is known,
+ *  which is the header. It is what tells a new isolate which version of the
+ *  archive to read, so it is kept no longer than the release name is. */
+const UNVERSIONED_TTL_S = 60 * 60;
 
 /** What clients get. The route path doesn't change when the release does,
  *  so these tiles can't be immutable: a moderate TTL with SWR is what lets
@@ -46,9 +51,10 @@ export function tileCacheKey(a: TileAddress): Request {
  *  bucket before it can look a tile up. */
 export const RELEASE_CACHE_KEY = `${CACHE_ORIGIN}/release`;
 
-function rangeCacheKey(archiveUrl: string, offset: number, length: number): Request {
+function rangeCacheKey(archiveUrl: string, offset: number, length: number, etag?: string): Request {
   const { host, pathname } = new URL(archiveUrl);
-  return new Request(`${CACHE_ORIGIN}/range/${host}${pathname}/${offset}-${length}`);
+  const version = etag ? encodeURIComponent(etag) : "unversioned";
+  return new Request(`${CACHE_ORIGIN}/range/${host}${pathname}/${version}/${offset}-${length}`);
 }
 
 /** The answer for `key` from the edge, or `produce`'s, kept for next time
@@ -96,8 +102,11 @@ export async function serveCachedTile(
  *  The pmtiles library keeps the header and directories per isolate, but
  *  an isolate is short-lived and every new one read them again from the
  *  bucket: a second or more before the first tile. Here they come from
- *  the edge instead, keyed on the archive URL (which carries the release)
- *  and the byte range.
+ *  the edge instead, keyed on the archive URL, the byte range and the ETag
+ *  the library asks for, so ranges of two versions of an archive are
+ *  never mixed. The header is read before the ETag is known; it is kept
+ *  for an hour, and dropped when a read against the ETag it carries finds
+ *  the archive changed, so the library's retry reads the new header.
  *
  *  Tile reads are told apart by the `AbortSignal`: the library passes the
  *  request's signal down for the tile read only, never for the header or a
@@ -110,12 +119,18 @@ export async function serveCachedTile(
  *  outlives the request that made it, and a directory is written once per
  *  isolate at most, so the wait is a local write against a bucket read. */
 export class ArchiveSource implements Source {
-  readonly #inner: Source;
+  readonly #open: () => Source;
+  #inner: Source;
   readonly #cache: Cache;
   readonly #tileReadMs = new WeakMap<AbortSignal, number>();
+  readonly #unversionedKeys = new Set<string>();
 
-  constructor(inner: Source, cache: Cache) {
-    this.#inner = inner;
+  /** `open` makes the source that reads the bucket. It is called again
+   *  after an ETag mismatch: a `FetchSource` that saw one asks every later
+   *  fetch for `cache: "reload"`, which workerd rejects. */
+  constructor(open: () => Source, cache: Cache) {
+    this.#open = open;
+    this.#inner = open();
     this.#cache = cache;
   }
 
@@ -131,23 +146,25 @@ export class ArchiveSource implements Source {
   ): Promise<RangeResponse> {
     if (signal) {
       const startedAt = Date.now();
-      const res = await this.#inner.getBytes(offset, length, signal, etag);
+      const res = await this.#read(offset, length, signal, etag);
       this.#tileReadMs.set(signal, (this.#tileReadMs.get(signal) ?? 0) + Date.now() - startedAt);
       return res;
     }
 
-    const key = rangeCacheKey(this.getKey(), offset, length);
+    const key = rangeCacheKey(this.getKey(), offset, length, etag);
+    if (!etag) this.#unversionedKeys.add(key.url);
     const hit = await this.#cache.match(key);
     if (hit) {
       return { data: await hit.arrayBuffer(), etag: hit.headers.get("x-archive-etag") ?? undefined };
     }
 
-    const res = await this.#inner.getBytes(offset, length, undefined, etag);
+    const res = await this.#read(offset, length, undefined, etag);
     // Only a full read is kept. The header read asks for more than it
     // needs and could come back short on a small archive, which is right
     // to use but wrong to file under the length that was asked for.
     if (res.data.byteLength === length) {
-      const headers: Record<string, string> = { "cache-control": `public, max-age=${EDGE_TTL_S}` };
+      const ttl = etag ? EDGE_TTL_S : UNVERSIONED_TTL_S;
+      const headers: Record<string, string> = { "cache-control": `public, max-age=${ttl}` };
       if (res.etag) headers["x-archive-etag"] = res.etag;
       try {
         await this.#cache.put(key, new Response(res.data.slice(0), { headers }));
@@ -156,6 +173,27 @@ export class ArchiveSource implements Source {
       }
     }
     return res;
+  }
+
+  async #read(
+    offset: number,
+    length: number,
+    signal: AbortSignal | undefined,
+    etag: string | undefined,
+  ): Promise<RangeResponse> {
+    try {
+      return await this.#inner.getBytes(offset, length, signal, etag);
+    } catch (e) {
+      if (e instanceof EtagMismatch) {
+        this.#inner = this.#open();
+        // Before rethrowing: the library retries on this error by reading
+        // the header again, and that read must not find the stale one.
+        await Promise.all(
+          [...this.#unversionedKeys].map((url) => this.#cache.delete(url).catch(() => false)),
+        );
+      }
+      throw e;
+    }
   }
 
   /** Time spent reading tile bytes for the request that owns `signal`. */

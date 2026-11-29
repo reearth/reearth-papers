@@ -226,7 +226,8 @@ function getArchive(release: string, theme: string): Archive {
   const key = `${release}/${theme}`;
   let archive = archiveCache.get(key);
   if (!archive) {
-    const source = new ArchiveSource(new FetchSource(archiveUrl(release, theme)), caches.default);
+    const url = archiveUrl(release, theme);
+    const source = new ArchiveSource(() => new FetchSource(url), caches.default);
     archive = { pmtiles: new PMTiles(source), source };
     archiveCache.set(key, archive);
   }
