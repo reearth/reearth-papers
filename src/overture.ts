@@ -348,6 +348,7 @@ export async function handleOvertureTile(
   // release looks up, and that isolate would fall over to the same answer.
   const key = tileCacheKey({ theme, release: listed, ...match });
   const response = await serveCachedTile(caches.default, ctx, key, async () => {
+    const tp = Date.now();
     const { archive, release } = await resolveArchive(theme, listed);
     const t1 = Date.now();
     const header = await archive.pmtiles.getHeader();
@@ -361,7 +362,7 @@ export async function handleOvertureTile(
     const tileMs = archive.source.tileReadMs(signal);
     // `header` is the header and root directory read, `dir` the leaf
     // directory reads, `tile` the tile's own bytes.
-    const timing = `header;dur=${t1 - tr}, dir;dur=${t2 - t1 - tileMs}, tile;dur=${tileMs}`;
+    const timing = `header;dur=${t1 - tp}, dir;dur=${t2 - t1 - tileMs}, tile;dur=${tileMs}`;
 
     // 204 (not 404) for an absent tile: MapLibre's vector source treats it
     // as a successful empty tile, correct for sparse coverage. Same

@@ -82,3 +82,11 @@ test("an absent tile is a 204 and is not kept", async (t) => {
   }
 });
 
+test("server-timing's header span does not include the tile cache lookup", async (t) => {
+  const colo = await edge(bucketFetch(new Map([[archiveUrl(OLD), release(1)]])));
+  t.after(() => colo.close());
+  const { timing } = await read(await colo.isolate(), T1, { "x-test-tile-lookup-ms": "200" });
+  const span = (name) => Number(timing.match(new RegExp(`${name};dur=(\\d+)`))[1]);
+  assert.ok(span("total") >= 200, timing);
+  assert.ok(span("header") < 200, timing);
+});
