@@ -310,11 +310,13 @@ async function shareRelease(release: string): Promise<void> {
 /** A release that has gone from the bucket shows up as a 404 on whichever
  *  read of its archive first misses every cache: the header, a directory
  *  or the tile. The listing that named it may be an hour old in this
- *  isolate and another hour at the edge, so list the bucket itself once. */
+ *  isolate and another hour at the edge, so list the bucket itself once,
+ *  and on a newer answer tell both before reading from it. */
 async function replaceGoneRelease(gone: string): Promise<string | null> {
   const fresh = await newestRelease();
   if (!fresh || fresh === gone) return null;
   resolved = { release: fresh, at: Date.now() };
+  await shareRelease(fresh);
   return fresh;
 }
 

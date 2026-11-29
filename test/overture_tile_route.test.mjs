@@ -43,6 +43,7 @@ async function read(isolate, tile, headers) {
   };
 }
 
+const lists = (bucket) => bucket.requests.filter((r) => r.url.includes("list-type=2")).length;
 
 test("a tile is read from the bucket once per colo, then answered from the edge", async (t) => {
   const bucket = bucketFetch(new Map([[archiveUrl(OLD), release(1)]]));
@@ -95,6 +96,21 @@ test("a release that left the bucket is replaced even when its header is at the 
   // only the tile's own bytes are left to read from the bucket.
   const next = await read(await colo.isolate(), T2);
   assert.deepEqual([next.status, next.release, next.body], [200, NEW, [2, 2]]);
+});
+
+test("after replacing a gone release, the next isolate does not list the bucket again", async (t) => {
+  const bucket = bucketFetch(new Map([[archiveUrl(NEW), release(2)]]));
+  const colo = await edge(bucket);
+  t.after(() => colo.close());
+  const first = await colo.isolate();
+  await first.setEdgeEntry(RELEASE_CACHE_KEY, OLD); // resolved before OLD left the bucket
+  assert.equal((await read(first, T1)).release, NEW);
+  assert.equal(await first.edgeEntry(RELEASE_CACHE_KEY), NEW);
+
+  const listed = lists(bucket);
+  const second = await read(await colo.isolate(), T2);
+  assert.deepEqual([second.status, second.release], [200, NEW]);
+  assert.equal(lists(bucket), listed, "no listing");
 });
 
 test("server-timing's header span does not include the tile cache lookup", async (t) => {
