@@ -12,10 +12,14 @@
 // only ever talks to us (same origin), so S3 needs no CORS — only HTTP
 // Range, which it has.
 //
-// Cost note: we store nothing. Each cold tile is one or more Range GETs
-// to S3 us-west-2; the pmtiles library caches the archive's header +
-// directory per isolate, and the edge cache (cache-control below)
-// absorbs repeat hits. There's no R2 storage or egress on our side.
+// Caching: the bucket is far from most users, so every read of it is
+// slow (a cold tile measured 1 to 3 s from Japan). Tile answers, the
+// archives' header and directory ranges, and the resolved release are
+// kept in the edge cache, which this worker writes itself
+// (src/overture_cache.ts): a Worker's own response is not cached at the
+// edge by its cache-control alone. The edge is per colo, so the first
+// request for a tile in each colo still reads the bucket. Nothing goes
+// to R2.
 //
 // Registry-driven, mirroring naturalearth_vector.ts: the central
 // registry (src/tilesets.ts) maps over OVERTURE_TILESETS. The MVT layer
@@ -41,10 +45,12 @@ import { headerSafeHtml } from "./render_cache.js";
 // gone one day, and every tile on these five routes became a 500.
 //
 // So the release is *resolved* instead — `currentRelease` below lists
-// the bucket and takes the newest, cached per isolate. The route path
+// the bucket and takes the newest, cached per isolate and at the edge for
+// an hour each. Every cache key carries the release, so a new one starts
+// from an empty namespace and nothing is purged. The route path
 // (/overture_*/{z}/{x}/{y}.mvt) doesn't change when the release does,
-// and tiles go out with a one-hour TTL, so a new release reaches clients
-// within the day on its own.
+// and tiles go out to clients with a one-hour TTL, so a new release
+// reaches them within the day on its own.
 //
 // This constant is what's left of the pin: the release the layer ids and
 // zoom ranges below were read from, and the release we fall back to if
@@ -207,8 +213,8 @@ export const OVERTURE_TILESETS_BY_ID: ReadonlyMap<string, OvertureTileset> = new
 
 // One PMTiles wrapper per release+theme, kept at module scope so the
 // pmtiles library's header/directory cache survives between requests on
-// the same isolate (cuts the cold-tile S3 round-trips to just the tile
-// read).
+// the same isolate. A new isolate gets those from the edge cache through
+// `ArchiveSource` instead of the bucket.
 interface Archive {
   pmtiles: PMTiles;
   source: ArchiveSource;

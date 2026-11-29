@@ -310,7 +310,8 @@ bash scripts/deploy.sh
 cd mirror/protomaps && npm run deploy
 ```
 
-CI (`.github/workflows/ci.yml`) runs typecheck and
+CI (`.github/workflows/ci.yml`) runs typecheck, the unit tests
+(`npm test`, Node's test runner over `test/`) and
 `wrangler deploy --dry-run` for each worker on every push, plus a
 Docker build of the renderer. `.github/workflows/deploy.yml` runs the
 deploy script automatically on pushes to `main`.
@@ -523,11 +524,37 @@ dated bomb: `2026-06-17.0` was simply gone one morning and all five
 `/overture_*` routes returned 500.
 
 So `src/overture.ts` resolves the release instead. `currentRelease`
-lists the bucket, takes the newest, and caches it for an hour per
-isolate; the route path doesn't change when the release does, and tiles
-go out `max-age=3600` with SWR, so a new release reaches clients within
-the day on its own. `x-overture-release` on a tile says which release
-served it.
+lists the bucket, takes the newest, and keeps it for an hour per isolate
+and an hour at the edge, so a new release can take two hours to reach a
+colo. The route path doesn't change when the release does, and tiles go
+out to clients `max-age=3600` with SWR, so a new release reaches them
+within the day on its own. `x-overture-release` on a tile says which
+release served it.
+
+**The edge cache is written by the worker, not by `cache-control`.** A
+Worker's own response is not cached at the edge because of its headers;
+before the worker stored anything, every Overture tile was a fresh round
+of Range reads against the US-west bucket, 0.5 to 19 s each from Japan.
+`src/overture_cache.ts` puts three things in `caches.default`:
+
+- **Tile answers**, keyed on the theme, z/x/y and the resolved release,
+  for 30 days. Only a 200 with bytes is kept. Errors, the 204 for a tile
+  the archive lacks and the 404 for a zoom it lacks are answered and
+  produced again next time.
+- **Header and directory ranges** of each archive, keyed on the archive
+  URL and byte range, so a new isolate does not read them from the
+  bucket again. Tile byte ranges are not kept here; the tile answer is.
+- **The resolved release**, for the hour above.
+
+No key carries anything from the request: no query string, header or
+cookie. A new release is a new namespace, so nothing is ever purged and
+the old one's entries just age out. The cache is per colo, so the first
+request for a tile in each colo still reads the bucket. `x-papers-cache`
+says `hit` or `miss`, and `server-timing` splits a miss into the
+listing (`release`), the header and root directory (`header`), the leaf
+directories (`dir`) and the tile's bytes (`tile`).
+`node scripts/overture-cache-check.mjs --base=...` checks a running
+worker.
 
 `OVERTURE_RELEASE` is still in the file, but only as the release its
 layer metadata was read from (and the fallback if the bucket can't be
