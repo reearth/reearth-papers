@@ -219,7 +219,7 @@ function getArchive(release: string, theme: string): Archive {
   const key = `${release}/${theme}`;
   let archive = archiveCache.get(key);
   if (!archive) {
-    const source = new ArchiveSource(new FetchSource(archiveUrl(release, theme)));
+    const source = new ArchiveSource(new FetchSource(archiveUrl(release, theme)), caches.default);
     archive = { pmtiles: new PMTiles(source), source };
     archiveCache.set(key, archive);
   }
@@ -335,7 +335,8 @@ export async function handleOvertureTile(
 
     // 204 (not 404) for an absent tile: MapLibre's vector source treats it
     // as a successful empty tile, correct for sparse coverage. Same
-    // rationale as pmtiles.ts / naturalearth_vector.ts. Not kept.
+    // rationale as pmtiles.ts / naturalearth_vector.ts. Not kept: with the
+    // directories at the edge, answering it again costs no bucket read.
     if (!tile) return new Response(null, { status: 204, headers: { "server-timing": timing } });
 
     // The archives are gzip-compressed, but `getZxy` returns

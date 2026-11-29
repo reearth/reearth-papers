@@ -42,6 +42,11 @@ export function tileCacheKey(a: TileAddress): Request {
   return new Request(`${CACHE_ORIGIN}/tile/${a.release}/${a.theme}/${a.z}/${a.x}/${a.y}.mvt`);
 }
 
+function rangeCacheKey(archiveUrl: string, offset: number, length: number): Request {
+  const { host, pathname } = new URL(archiveUrl);
+  return new Request(`${CACHE_ORIGIN}/range/${host}${pathname}/${offset}-${length}`);
+}
+
 /** The answer for `key` from the edge, or `produce`'s, kept for next time
  *  if it is a tile.
  *
@@ -81,18 +86,33 @@ export async function serveCachedTile(
   return response;
 }
 
-/** Wraps an archive's `FetchSource` and times its tile reads.
+/** Wraps an archive's `FetchSource` so its header and directory reads go
+ *  through the edge cache, and times its tile reads.
  *
- *  One instance serves every request on the isolate, so the time is filed
- *  under the `AbortSignal` the request handed `getZxy`: the pmtiles library
- *  passes it down for the tile read only, never for the header or directory
- *  reads, which is what lets the caller tell the two apart. */
+ *  The pmtiles library keeps the header and directories per isolate, but
+ *  an isolate is short-lived and every new one read them again from the
+ *  bucket: a second or more before the first tile. Here they come from
+ *  the edge instead, keyed on the archive URL (which carries the release)
+ *  and the byte range.
+ *
+ *  Tile reads are told apart by the `AbortSignal`: the library passes the
+ *  request's signal down for the tile read only, never for the header or a
+ *  directory. Those are not cached here, since `serveCachedTile` keeps the
+ *  tile itself, and their time is filed under the signal so the caller can
+ *  report it. One instance serves every request on the isolate, hence the
+ *  map rather than a field.
+ *
+ *  The write is awaited rather than handed to `waitUntil`: this object
+ *  outlives the request that made it, and a directory is written once per
+ *  isolate at most, so the wait is a local write against a bucket read. */
 export class ArchiveSource implements Source {
   readonly #inner: Source;
+  readonly #cache: Cache;
   readonly #tileReadMs = new WeakMap<AbortSignal, number>();
 
-  constructor(inner: Source) {
+  constructor(inner: Source, cache: Cache) {
     this.#inner = inner;
+    this.#cache = cache;
   }
 
   getKey(): string {
@@ -105,10 +125,31 @@ export class ArchiveSource implements Source {
     signal?: AbortSignal,
     etag?: string,
   ): Promise<RangeResponse> {
-    const startedAt = Date.now();
-    const res = await this.#inner.getBytes(offset, length, signal, etag);
     if (signal) {
+      const startedAt = Date.now();
+      const res = await this.#inner.getBytes(offset, length, signal, etag);
       this.#tileReadMs.set(signal, (this.#tileReadMs.get(signal) ?? 0) + Date.now() - startedAt);
+      return res;
+    }
+
+    const key = rangeCacheKey(this.getKey(), offset, length);
+    const hit = await this.#cache.match(key);
+    if (hit) {
+      return { data: await hit.arrayBuffer(), etag: hit.headers.get("x-archive-etag") ?? undefined };
+    }
+
+    const res = await this.#inner.getBytes(offset, length, undefined, etag);
+    // Only a full read is kept. The header read asks for more than it
+    // needs and could come back short on a small archive, which is right
+    // to use but wrong to file under the length that was asked for.
+    if (res.data.byteLength === length) {
+      const headers: Record<string, string> = { "cache-control": `public, max-age=${EDGE_TTL_S}` };
+      if (res.etag) headers["x-archive-etag"] = res.etag;
+      try {
+        await this.#cache.put(key, new Response(res.data.slice(0), { headers }));
+      } catch (e) {
+        console.warn(`overture: range cache write failed (${String(e)})`);
+      }
     }
     return res;
   }
