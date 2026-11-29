@@ -25,6 +25,7 @@
 import { attributionOf } from "./credits.js";
 import { FetchSource, PMTiles } from "pmtiles";
 
+import { ArchiveSource } from "./overture_cache.js";
 import { headerSafeHtml } from "./render_cache.js";
 
 // Overture ships monthly releases and the version is part of the S3
@@ -202,16 +203,22 @@ export const OVERTURE_TILESETS_BY_ID: ReadonlyMap<string, OvertureTileset> = new
 // pmtiles library's header/directory cache survives between requests on
 // the same isolate (cuts the cold-tile S3 round-trips to just the tile
 // read).
-const archiveCache = new Map<string, PMTiles>();
+interface Archive {
+  pmtiles: PMTiles;
+  source: ArchiveSource;
+}
 
-function getArchive(release: string, theme: string): PMTiles {
+const archiveCache = new Map<string, Archive>();
+
+function getArchive(release: string, theme: string): Archive {
   const key = `${release}/${theme}`;
-  let pm = archiveCache.get(key);
-  if (!pm) {
-    pm = new PMTiles(new FetchSource(archiveUrl(release, theme)));
-    archiveCache.set(key, pm);
+  let archive = archiveCache.get(key);
+  if (!archive) {
+    const source = new ArchiveSource(new FetchSource(archiveUrl(release, theme)));
+    archive = { pmtiles: new PMTiles(source), source };
+    archiveCache.set(key, archive);
   }
-  return pm;
+  return archive;
 }
 
 /** How long a resolved release is trusted before the bucket is listed
@@ -271,18 +278,20 @@ async function currentRelease(): Promise<string> {
  *  404, which the pmtiles library raises. That can only happen on a
  *  cached answer old enough to have expired upstream but not here, so
  *  re-listing once is the whole recovery. */
-async function resolveArchive(theme: string): Promise<{ archive: PMTiles; release: string }> {
-  const release = await currentRelease();
+async function resolveArchive(
+  theme: string,
+  release: string,
+): Promise<{ archive: Archive; release: string }> {
   const archive = getArchive(release, theme);
   try {
-    await archive.getHeader();
+    await archive.pmtiles.getHeader();
     return { archive, release };
   } catch (e) {
     const fresh = await newestRelease();
     if (!fresh || fresh === release) throw e;
     resolved = { release: fresh, at: Date.now() };
     const alt = getArchive(fresh, theme);
-    await alt.getHeader(); // if this fails too, the failure is real
+    await alt.pmtiles.getHeader(); // if this fails too, the failure is real
     console.warn(`overture: ${release} unreadable (${String(e)}); serving ${fresh}`);
     return { archive: alt, release: fresh };
   }
@@ -292,18 +301,34 @@ export async function handleOvertureTile(
   theme: string,
   match: { z: number; x: number; y: number },
 ): Promise<Response> {
-  const { archive, release } = await resolveArchive(theme);
-  const header = await archive.getHeader();
+  // A Worker's clock only moves on I/O, and every step timed here is I/O,
+  // so these spans are real. Tile decompression is CPU and lands in none.
+  const t0 = Date.now();
+  const listed = await currentRelease();
+  const tr = Date.now();
+  const { archive, release } = await resolveArchive(theme, listed);
+  const t1 = Date.now();
+  const header = await archive.pmtiles.getHeader();
 
   if (match.z < header.minZoom || match.z > header.maxZoom) {
     return new Response("zoom out of range", { status: 404 });
   }
 
-  const tile = await archive.getZxy(match.z, match.x, match.y);
+  const signal = new AbortController().signal;
+  const tile = await archive.pmtiles.getZxy(match.z, match.x, match.y, signal);
+  const t2 = Date.now();
+  const tileMs = archive.source.tileReadMs(signal);
+  // `release` is the bucket listing, `header` the header and root
+  // directory read, `dir` the leaf directory reads (each nothing once this
+  // isolate holds it), and `tile` the tile's own bytes.
+  const timing =
+    `release;dur=${tr - t0}, header;dur=${t1 - tr}, dir;dur=${t2 - t1 - tileMs}, ` +
+    `tile;dur=${tileMs}, total;dur=${t2 - t0}`;
+
   // 204 (not 404) for an absent tile: MapLibre's vector source treats it
   // as a successful empty tile, correct for sparse coverage. Same
   // rationale as pmtiles.ts / naturalearth_vector.ts.
-  if (!tile) return new Response(null, { status: 204 });
+  if (!tile) return new Response(null, { status: 204, headers: { "server-timing": timing } });
 
   // The archives are gzip-compressed, but `getZxy` returns
   // already-decompressed bytes (it consults the header's tileCompression
@@ -320,6 +345,7 @@ export async function handleOvertureTile(
       // currently reading.
       "x-overture-release": release,
       "x-attribution": headerSafeHtml(OVERTURE_ATTRIBUTION),
+      "server-timing": timing,
     },
   });
 }
