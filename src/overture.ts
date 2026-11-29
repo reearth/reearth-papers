@@ -13,7 +13,7 @@
 // Range, which it has.
 //
 // Caching: the bucket is far from most users, so every read of it is
-// slow (a cold tile measured 1 to 3 s from Japan). Tile answers, the
+// slow (CONTRIBUTING.md section 9 has the numbers). Tile answers, the
 // archives' header and directory ranges, and the resolved release are
 // kept in the edge cache, which this worker writes itself
 // (src/overture_cache.ts): a Worker's own response is not cached at the
@@ -47,8 +47,8 @@ import { headerSafeHtml } from "./render_cache.js";
 //
 // So the release is *resolved* instead — `currentRelease` below lists
 // the bucket and takes the newest, cached per isolate and at the edge for
-// an hour each. Every cache key carries the release, so a new one starts
-// from an empty namespace and nothing is purged. The route path
+// an hour each. Every tile and range key carries the release, so a new
+// one starts from an empty namespace and nothing is purged. The route path
 // (/overture_*/{z}/{x}/{y}.mvt) doesn't change when the release does,
 // and tiles go out to clients with a one-hour TTL, so a new release
 // reaches them within the day on its own.

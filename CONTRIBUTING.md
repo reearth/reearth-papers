@@ -534,25 +534,38 @@ release served it.
 **The edge cache is written by the worker, not by `cache-control`.** A
 Worker's own response is not cached at the edge because of its headers;
 before the worker stored anything, every Overture tile was a fresh round
-of Range reads against the US-west bucket, 0.5 to 19 s each from Japan.
+of Range reads against the US-west bucket. Ten cold tiles from one
+client on 2026-11-30 took 0.6 to 19.6 s per request in production
+(median 4.7 s) and 0.3 to 3.3 s through local `wrangler dev`.
 `src/overture_cache.ts` puts three things in `caches.default`:
 
 - **Tile answers**, keyed on the theme, z/x/y and the resolved release,
   for 30 days. Only a 200 with bytes is kept. Errors, the 204 for a tile
   the archive lacks and the 404 for a zoom it lacks are answered and
   produced again next time.
-- **Header and directory ranges** of each archive, keyed on the archive
-  URL and byte range, so a new isolate does not read them from the
-  bucket again. Tile byte ranges are not kept here; the tile answer is.
+- **Header and directory ranges** of each archive, so a new isolate does
+  not read them from the bucket again. A directory is keyed on the
+  archive URL, the byte range and the archive's ETag, for 30 days. The
+  header is read before the ETag is known, so it is kept for an hour.
+  Tile byte ranges are not kept here; the tile answer is.
 - **The resolved release**, for the hour above.
 
 No key carries anything from the request: no query string, header or
 cookie. A new release is a new namespace, so nothing is ever purged and
-the old one's entries just age out. The cache is per colo, so the first
+the old one's entries just age out. Ranges of two versions of one
+archive are never combined: if Overture rewrites an archive in place, the
+first read that reaches the bucket with the old ETag drops the cached
+header and reads again, though tile answers already stored stay as they
+were. A 404 or 403 on any
+read of an archive, from a release that left the bucket, makes the route
+list the bucket once, serve the tile from the newer release and put that
+release at the edge. To start the whole cache afresh, bump the `v1` in
+`CACHE_ORIGIN` in `src/overture_cache.ts` and deploy; the old entries are
+no longer looked up and age out. The cache is per colo, so the first
 request for a tile in each colo still reads the bucket. `x-papers-cache`
 says `hit` or `miss`, and `server-timing` splits a miss into the
-listing (`release`), the header and root directory (`header`), the leaf
-directories (`dir`) and the tile's bytes (`tile`).
+release lookup (`release`), the header and root directory (`header`),
+the leaf directories (`dir`) and the tile's bytes (`tile`).
 `node scripts/overture-cache-check.mjs --base=...` checks a running
 worker.
 

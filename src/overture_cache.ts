@@ -3,9 +3,10 @@
 // Overture's archives sit in one US-west bucket, and every read of one is a
 // Range GET across the Pacific or the Atlantic for most of our users, slow
 // enough to dominate a tile (CONTRIBUTING.md section 9 has the numbers).
-// Tile answers are keyed on the release, and archive ranges on the
+// Tile answers are keyed on the release and directory ranges on the
 // archive's ETag, so a new release or a rewritten archive starts a fresh
-// namespace and nothing is ever purged.
+// namespace and nothing is ever purged. The header, which names the ETag,
+// is kept for an hour.
 //
 // Keys are built from what the server resolved or the bucket answered,
 // never from the request: no query string, header or cookie reaches them,
