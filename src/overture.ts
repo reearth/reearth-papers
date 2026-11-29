@@ -27,6 +27,7 @@ import { FetchSource, PMTiles } from "pmtiles";
 
 import {
   ArchiveSource,
+  RELEASE_CACHE_KEY,
   serveCachedTile,
   TILE_CACHE_CONTROL,
   tileCacheKey,
@@ -241,12 +242,16 @@ let resolved: { release: string; at: number } | null = null;
 /** Newest release still in the bucket, or null if it can't be listed.
  *
  *  Names are `YYYY-MM-DD.N`; compare the date and the number separately
- *  rather than betting that N never reaches double digits. */
+ *  rather than betting that N never reaches double digits. Anything else
+ *  in the listing is skipped: the name goes into archive URLs and cache
+ *  keys. */
 async function newestRelease(): Promise<string | null> {
   const res = await fetch(`${S3_BUCKET}/?list-type=2&delimiter=/&prefix=tiles%2F`);
   if (!res.ok) return null;
   const xml = await res.text();
-  const names = [...xml.matchAll(/<Prefix>tiles\/([^<\/]+)\/<\/Prefix>/g)].map((m) => m[1]);
+  const names = [...xml.matchAll(/<Prefix>tiles\/(\d{4}-\d{2}-\d{2}\.\d+)\/<\/Prefix>/g)].map(
+    (m) => m[1],
+  );
   let best: string | null = null;
   for (const name of names) {
     if (best === null || compareReleases(name, best) > 0) best = name;
@@ -266,12 +271,30 @@ function compareReleases(a: string, b: string): number {
  *  the tile over a listing that will probably work next time. */
 async function currentRelease(): Promise<string> {
   if (resolved && Date.now() - resolved.at < RELEASE_TTL_MS) return resolved.release;
-  const newest = await newestRelease();
+  const newest = await sharedNewestRelease();
   if (!newest) return resolved?.release ?? OVERTURE_RELEASE;
   if (resolved && resolved.release !== newest) {
     console.log(`overture: release ${resolved.release} → ${newest}`);
   }
   resolved = { release: newest, at: Date.now() };
+  return newest;
+}
+
+/** `newestRelease`, shared through the edge cache for as long as one
+ *  isolate trusts it. A listing is a bucket round trip, which on a cold
+ *  isolate was most of the wait for a tile the edge already held. A new
+ *  release can therefore take two TTLs to reach a colo. */
+async function sharedNewestRelease(): Promise<string | null> {
+  const cache = caches.default;
+  const hit = await cache.match(RELEASE_CACHE_KEY);
+  if (hit) return hit.text();
+  const newest = await newestRelease();
+  if (newest) {
+    const headers = { "cache-control": `public, max-age=${RELEASE_TTL_MS / 1000}` };
+    await cache
+      .put(RELEASE_CACHE_KEY, new Response(newest, { headers }))
+      .catch((e) => console.warn(`overture: release cache write failed (${String(e)})`));
+  }
   return newest;
 }
 

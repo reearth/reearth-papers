@@ -42,6 +42,10 @@ export function tileCacheKey(a: TileAddress): Request {
   return new Request(`${CACHE_ORIGIN}/tile/${a.release}/${a.theme}/${a.z}/${a.x}/${a.y}.mvt`);
 }
 
+/** Where the newest release is kept, so a cold isolate need not list the
+ *  bucket before it can look a tile up. */
+export const RELEASE_CACHE_KEY = `${CACHE_ORIGIN}/release`;
+
 function rangeCacheKey(archiveUrl: string, offset: number, length: number): Request {
   const { host, pathname } = new URL(archiveUrl);
   return new Request(`${CACHE_ORIGIN}/range/${host}${pathname}/${offset}-${length}`);
