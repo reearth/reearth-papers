@@ -113,16 +113,25 @@ export function pmtilesArchive(tiles, { minZoom = 0, maxZoom = 14 } = {}) {
 }
 
 /** A `fetch` for a bucket holding `objects` (URL → { bytes, etag }), which
- *  the test can rewrite or delete between reads. It answers Range GETs the
- *  way S3 does and refuses `cache: "reload"` the way workerd does. Every
- *  request is recorded. */
+ *  the test can rewrite or delete between reads. It answers Range GETs and
+ *  `list-type=2` listings the way S3 does, and refuses `cache: "reload"`
+ *  the way workerd does. Every request is recorded. */
 export function bucketFetch(objects) {
   const requests = [];
   const fetch = async (input, init = {}) => {
-    const url = new Request(input).url;
-    const range = new Headers(init.headers).get("range");
+    const url = typeof input === "string" ? input : input.url;
+    const range = new Headers(init.headers ?? input.headers).get("range");
     requests.push({ url, range });
     if (init.cache === "reload") throw new TypeError("Unsupported cache mode: reload");
+    const { origin, searchParams } = new URL(url);
+    if (searchParams.get("list-type") === "2") {
+      const prefix = `${origin}/${searchParams.get("prefix")}`;
+      const names = new Set(
+        [...objects.keys()].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length).split("/")[0]),
+      );
+      const xml = [...names].map((n) => `<CommonPrefixes><Prefix>tiles/${n}/</Prefix></CommonPrefixes>`);
+      return new Response(`<ListBucketResult>${xml.join("")}</ListBucketResult>`);
+    }
     const object = objects.get(url);
     if (!object) return new Response("NoSuchKey", { status: 404 });
     const [, from, to] = range.match(/^bytes=(\d+)-(\d+)$/);
