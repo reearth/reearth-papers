@@ -45,6 +45,33 @@ test("a second request for a tile is answered from the edge, unchanged", async (
   assert.equal(second.response.headers.get("server-timing"), null);
 });
 
+test("a hit carries the route's headers, not the ones the edge adds to a match", async () => {
+  const cache = fakeCache();
+  const ctx = fakeCtx();
+  await serve(cache, ctx, async () => tile());
+  // What the edge answers a match with on top of the stored entry.
+  const entry = [...cache.entries.values()][0];
+  entry.headers.set("age", "90000");
+  entry.headers.set("date", "Mon, 01 Jan 2024 00:00:00 GMT");
+  entry.headers.set("cf-cache-status", "HIT");
+  entry.headers.set("x-attribution", "Overture");
+
+  const hit = await serve(cache, ctx, async () => assert.fail("not produced"));
+  for (const name of ["age", "date", "cf-cache-status", "server-timing"]) {
+    assert.equal(hit.response.headers.get(name), null, `${name} is not passed on`);
+  }
+  assert.deepEqual(
+    [...hit.response.headers].sort(),
+    [
+      ["cache-control", TILE_CACHE_CONTROL],
+      ["content-type", "application/vnd.mapbox-vector-tile"],
+      ["x-attribution", "Overture"],
+      ["x-overture-release", address.release],
+      ["x-papers-cache", "hit"],
+    ],
+  );
+});
+
 test("the key is the tile address alone", () => {
   const key = new URL(tileCacheKey(address).url);
   assert.equal(key.search, "");

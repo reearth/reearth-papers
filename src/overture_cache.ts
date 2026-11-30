@@ -65,6 +65,22 @@ function rangeCacheKey(archiveUrl: string, offset: number, length: number, etag?
  *  has rolled out of the bucket. */
 export class ArchiveGone extends Error {}
 
+/** The headers of a tile answer that describe its bytes. A match also
+ *  carries the edge's own (`age`, `date`, `cf-cache-status`) and the
+ *  entry's TTL, and an `age` past the client's max-age would make the
+ *  tile stale on arrival. */
+const TILE_HEADERS = ["content-type", "x-overture-release", "x-attribution"];
+
+/** `from`'s tile headers, with the client TTL. */
+export function tileHeaders(from: Headers): Headers {
+  const headers = new Headers({ "cache-control": TILE_CACHE_CONTROL });
+  for (const name of TILE_HEADERS) {
+    const value = from.get(name);
+    if (value !== null) headers.set(name, value);
+  }
+  return headers;
+}
+
 /** The answer for `key` from the edge, or `produce`'s, kept for next time
  *  if it is a tile.
  *
@@ -80,10 +96,9 @@ export async function serveCachedTile(
 ): Promise<Response> {
   const hit = await cache.match(key);
   if (hit) {
-    const response = new Response(hit.body, hit);
-    response.headers.set("cache-control", TILE_CACHE_CONTROL);
-    response.headers.set("x-papers-cache", "hit");
-    return response;
+    const headers = tileHeaders(hit.headers);
+    headers.set("x-papers-cache", "hit");
+    return new Response(hit.body, { headers });
   }
 
   const produced = await produce();
