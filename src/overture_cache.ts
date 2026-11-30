@@ -34,10 +34,12 @@ const UNVERSIONED_TTL_S = 60 * 60;
 export const TILE_CACHE_CONTROL = "public, max-age=3600, stale-while-revalidate=86400";
 
 /** One tile of one theme's archive in one release: everything that decides
- *  its bytes. `theme` comes from the tileset registry and z/x/y from the
- *  route's digit groups. */
+ *  its bytes. `theme` and `variant` come from the tileset registry and
+ *  z/x/y from the route's digit groups. */
 export interface TileAddress {
   theme: string;
+  /** The variant's name, for a tile cut from the theme's (see overture.ts). */
+  variant?: string;
   release: string;
   z: number;
   x: number;
@@ -45,7 +47,8 @@ export interface TileAddress {
 }
 
 export function tileCacheKey(a: TileAddress): Request {
-  return new Request(`${CACHE_ORIGIN}/tile/${a.release}/${a.theme}/${a.z}/${a.x}/${a.y}.mvt`);
+  const tileset = a.variant ? `${a.theme}/${a.variant}` : a.theme;
+  return new Request(`${CACHE_ORIGIN}/tile/${a.release}/${tileset}/${a.z}/${a.x}/${a.y}.mvt`);
 }
 
 /** Where the newest release is kept, so a cold isolate need not list the
@@ -78,18 +81,55 @@ export function tileHeaders(from: Headers): Headers {
   return headers;
 }
 
+/** A tile, as a 200 answer's bytes and headers. The bytes are held once
+ *  and handed on, not read out of a Response: the largest are tens of MB,
+ *  and each Response made from them is a copy. */
+export interface TileBytes {
+  bytes: Uint8Array;
+  headers: Headers;
+}
+
+/** What makes a tile: the tile, or an answer that is not one (a 204, a
+ *  404, a 502), which goes out as it is and is never stored. */
+export type Produced = TileBytes | Response;
+
+type Ctx = Pick<ExecutionContext, "waitUntil">;
+
+function keep(cache: Cache, ctx: Ctx, key: Request, response: Response): void {
+  // A clone shares the bytes; a second Response from them would copy them.
+  const stored = response.clone();
+  stored.headers.set("cache-control", `public, max-age=${EDGE_TTL_S}`);
+  stored.headers.delete("server-timing");
+  stored.headers.delete("x-papers-cache");
+  ctx.waitUntil(cache.put(key, stored));
+}
+
+/** `tile` as the miss it went out as, kept under `key` if it has bytes. */
+function sendAndKeep(cache: Cache, ctx: Ctx, key: Request, tile: TileBytes): Response {
+  const response = new Response(tile.bytes, { headers: tile.headers });
+  response.headers.set("x-papers-cache", "miss");
+  if (tile.bytes.byteLength > 0) keep(cache, ctx, key, response);
+  return response;
+}
+
+function passOn(answer: Response): Response {
+  const response = new Response(answer.body, answer);
+  response.headers.set("x-papers-cache", "miss");
+  return response;
+}
+
 /** The answer for `key` from the edge, or `produce`'s, kept for next time
  *  if it is a tile.
  *
- *  Only a 200 with bytes is stored. Errors (thrown or answered), the 204
+ *  Only a tile with bytes is stored. Errors (thrown or answered), the 204
  *  for a tile the archive doesn't have and the 404 for a zoom it doesn't
  *  carry all go out as they are and are produced again next time. `x-papers-cache`
  *  says which way the answer came. */
 export async function serveCachedTile(
   cache: Cache,
-  ctx: Pick<ExecutionContext, "waitUntil">,
+  ctx: Ctx,
   key: Request,
-  produce: () => Promise<Response>,
+  produce: () => Promise<Produced>,
 ): Promise<Response> {
   const hit = await cache.match(key);
   if (hit) {
@@ -97,23 +137,30 @@ export async function serveCachedTile(
     headers.set("x-papers-cache", "hit");
     return new Response(hit.body, { headers });
   }
-
   const produced = await produce();
-  if (produced.status !== 200) {
-    const response = new Response(produced.body, produced);
-    response.headers.set("x-papers-cache", "miss");
-    return response;
+  return produced instanceof Response ? passOn(produced) : sendAndKeep(cache, ctx, key, produced);
+}
+
+/** `derive` of `key`'s tile, which comes from the edge or from `produce`
+ *  and is then kept as `serveCachedTile` would keep it, whatever `derive`
+ *  answers. It is kept after `derive` has run, so the copy the store makes
+ *  is not alive beside `derive`'s work. */
+export async function deriveFromCachedTile(
+  cache: Cache,
+  ctx: Ctx,
+  key: Request,
+  produce: () => Promise<Produced>,
+  derive: (tile: TileBytes) => Produced,
+): Promise<Produced> {
+  const hit = await cache.match(key);
+  if (hit) return derive({ bytes: new Uint8Array(await hit.arrayBuffer()), headers: tileHeaders(hit.headers) });
+  const produced = await produce();
+  if (produced instanceof Response) return produced;
+  try {
+    return derive(produced);
+  } finally {
+    sendAndKeep(cache, ctx, key, produced);
   }
-  const bytes = await produced.arrayBuffer();
-  const response = new Response(bytes, produced);
-  response.headers.set("x-papers-cache", "miss");
-  if (bytes.byteLength > 0) {
-    const stored = new Response(bytes, produced);
-    stored.headers.set("cache-control", `public, max-age=${EDGE_TTL_S}`);
-    stored.headers.delete("server-timing");
-    ctx.waitUntil(cache.put(key, stored));
-  }
-  return response;
 }
 
 /** Wraps an archive's `FetchSource` so its header and directory reads go

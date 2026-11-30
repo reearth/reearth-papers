@@ -7,14 +7,15 @@ import { fakeCache, fakeCtx } from "./fakes.mjs";
 const address = { theme: "buildings", release: "2026-11-18.0", z: 14, x: 11796, y: 6808 };
 
 function tile(bytes = new Uint8Array([1, 2, 3])) {
-  return new Response(bytes, {
-    headers: {
+  return {
+    bytes,
+    headers: new Headers({
       "content-type": "application/vnd.mapbox-vector-tile",
       "cache-control": TILE_CACHE_CONTROL,
       "x-overture-release": address.release,
       "server-timing": "tile;dur=900",
-    },
-  });
+    }),
+  };
 }
 
 async function serve(cache, ctx, produce, a = address) {
@@ -79,6 +80,17 @@ test("the key is the tile address alone", () => {
   for (const field of ["theme", "release", "z", "x", "y"]) {
     const other = { ...address, [field]: field === "theme" || field === "release" ? "other" : 1 };
     assert.notEqual(tileCacheKey(other).url, key.href, `${field} is part of the key`);
+  }
+});
+
+test("a variant's tile has its own key, and no request text reaches it", () => {
+  const slim = new URL(tileCacheKey({ ...address, variant: "slim" }).url);
+  assert.notEqual(slim.href, tileCacheKey(address).url);
+  assert.equal(slim.search, "");
+  assert.equal(tileCacheKey({ ...address, variant: "slim" }).url, slim.href);
+  for (const field of ["theme", "release", "z", "x", "y", "variant"]) {
+    const other = { ...address, variant: "slim", [field]: ["theme", "release", "variant"].includes(field) ? "other" : 1 };
+    assert.notEqual(tileCacheKey(other).url, slim.href, `${field} is part of the key`);
   }
 });
 

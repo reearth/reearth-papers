@@ -11,7 +11,7 @@ import { build } from "esbuild";
 import { Miniflare } from "miniflare";
 
 const entry = `
-import { handleOvertureTile } from "./src/overture.ts";
+import { handleOvertureTile, OVERTURE_TILESETS_BY_ID } from "./src/overture.ts";
 const realMatch = caches.default.match.bind(caches.default);
 export default {
   async fetch(request, env, ctx) {
@@ -21,17 +21,24 @@ export default {
       if (delay && new URL(key.url ?? key).pathname.includes("/tile/")) await scheduler.wait(delay);
       return realMatch(key, ...rest);
     };
+    if (url.pathname === "/tileset") return Response.json(OVERTURE_TILESETS_BY_ID.get(url.searchParams.get("id")));
     if (url.pathname === "/edge") {
       const key = url.searchParams.get("key");
       if (request.method === "PUT") {
-        await caches.default.put(key, new Response(await request.text(), { headers: { "cache-control": "max-age=3600" } }));
+        const headers = { "cache-control": "max-age=3600", ...JSON.parse(request.headers.get("x-entry-headers") ?? "{}") };
+        await caches.default.put(key, new Response(await request.arrayBuffer(), { headers }));
         return new Response(null, { status: 204 });
       }
       const hit = await realMatch(key);
-      return hit ? new Response(await hit.text()) : new Response(null, { status: 404 });
+      if (!hit) return new Response(null, { status: 404 });
+      return new Response(await hit.arrayBuffer(), {
+        headers: { "x-entry-headers": JSON.stringify(Object.fromEntries(hit.headers)) },
+      });
     }
-    const [, theme, z, x, y] = url.pathname.split("/");
-    return handleOvertureTile(ctx, theme, { z: Number(z), x: Number(x), y: Number(y) });
+    // A tileset id, or a bare theme for its full tiles.
+    const [, name, z, x, y] = url.pathname.split("/");
+    const tileset = OVERTURE_TILESETS_BY_ID.get(name) ?? { theme: name };
+    return handleOvertureTile(ctx, tileset, { z: Number(z), x: Number(x), y: Number(y) });
   },
 };`;
 
@@ -84,8 +91,18 @@ export async function edge(bucket) {
           const res = await mf.dispatchFetch(`http://localhost/edge?key=${encodeURIComponent(key)}`);
           return res.status === 200 ? res.text() : null;
         },
-        setEdgeEntry: (key, value) =>
-          mf.dispatchFetch(`http://localhost/edge?key=${encodeURIComponent(key)}`, { method: "PUT", body: value }),
+        /** The entry's headers as an object, or null if there is none. */
+        edgeEntryHeaders: async (key) => {
+          const res = await mf.dispatchFetch(`http://localhost/edge?key=${encodeURIComponent(key)}`);
+          await res.arrayBuffer();
+          return res.status === 200 ? JSON.parse(res.headers.get("x-entry-headers")) : null;
+        },
+        setEdgeEntry: (key, value, headers = {}) =>
+          mf.dispatchFetch(`http://localhost/edge?key=${encodeURIComponent(key)}`, {
+            method: "PUT",
+            body: value,
+            headers: { "x-entry-headers": JSON.stringify(headers) },
+          }),
       };
     },
     async close() {
