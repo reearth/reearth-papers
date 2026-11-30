@@ -202,6 +202,7 @@ function planLayer(buf: Uint8Array, layer: Field, keep: ReadonlySet<string>): La
       newKey.push(kept ? keptKeys++ : -1);
       keptKey.push(kept);
     } else if (f.number === LAYER_VALUE) {
+      if (f.wireType !== BYTES) throw new MalformedTile("value of an unexpected wire type");
       valueCount++;
     }
   }

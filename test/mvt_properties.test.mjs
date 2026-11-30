@@ -186,6 +186,24 @@ for (const [name, bytes] of [
   ["a tag naming a value the layer lacks", vectorTile([{ ...second, features: [{ ...second.features[0], tags: [0, 9] }] }])],
   ["an odd number of tags", vectorTile([{ ...second, features: [{ ...second.features[0], tags: [0, 0, 1] }] }])],
   ["a key that is not UTF-8", Uint8Array.of(0x1a, 0x04, 0x1a, 0x02, 0xc3, 0x28)],
+  // Values A, a varint where a Value message belongs, then C, and a tag
+  // (id, 1): a reader that skips the varint takes the tag to name C.
+  [
+    "a value that is not a message",
+    (() => {
+      const feature = [0x12, 0x02, 0x00, 0x01, 0x18, 0x01, 0x22, 0x03, 0x09, 0x02, 0x02];
+      const layer = [
+        0x0a, 0x05, ...new TextEncoder().encode("place"),
+        0x12, feature.length, ...feature,
+        0x1a, 0x02, ...new TextEncoder().encode("id"),
+        0x22, 0x03, 0x0a, 0x01, 0x41,
+        0x20, 0x05,
+        0x22, 0x03, 0x0a, 0x01, 0x43,
+        0x78, 0x02,
+      ];
+      return Uint8Array.of(0x1a, layer.length, ...layer);
+    })(),
+  ],
 ]) {
   test(`${name} is refused as malformed`, () => {
     assert.throws(() => keepProperties(bytes, KEEP), MalformedTile);
