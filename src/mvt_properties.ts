@@ -8,8 +8,10 @@
 // as the bytes it was, so it cannot change.
 //
 // The output is sized before it is written and written once, into one
-// buffer: a city tile has tens of thousands of features, and a chunk or a
-// small array per field cost more in garbage collection than the copying.
+// buffer. Besides the input and that buffer, a layer's rewrite holds one
+// integer per key and one per value: its features are read again on each
+// pass rather than kept, since the largest city tiles have hundreds of
+// thousands of them and the Worker running this has 128 MB in all.
 //
 // Wire format: https://github.com/mapbox/vector-tile-spec/blob/master/2.1/vector_tile.proto
 
@@ -27,30 +29,37 @@ const LAYER_KEY = 3;
 const LAYER_VALUE = 4;
 const FEATURE_TAGS = 2;
 
-/** One field of a message, as offsets into the tile: the whole field
- *  (tag included) is `start..end`, a length-delimited payload `from..end`. */
-interface Field {
-  number: number;
-  wireType: number;
-  start: number;
-  from: number;
-  end: number;
-}
-
-/** Reads fields and varints of `buf` between `at` and `end`. */
-class Reader {
+/** Walks the fields of one message of `buf`. After `next()` the field is
+ *  `start..to` with its tag, a length-delimited payload is `from..to`, and
+ *  a varint's value is `value`. Reset per message, so reading a field
+ *  makes no object. */
+class Fields {
   readonly buf: Uint8Array;
-  at: number;
-  readonly end: number;
+  at = 0;
+  end = 0;
+  number = 0;
+  wireType = 0;
+  start = 0;
+  from = 0;
+  to = 0;
+  value = 0;
 
-  constructor(buf: Uint8Array, at: number, end: number) {
+  constructor(buf: Uint8Array) {
     this.buf = buf;
+  }
+
+  reset(at: number, end: number): this {
     this.at = at;
     this.end = end;
+    return this;
   }
 
   get done(): boolean {
     return this.at >= this.end;
+  }
+
+  get length(): number {
+    return this.to - this.start;
   }
 
   varint(): number {
@@ -71,23 +80,25 @@ class Reader {
     this.at += length;
   }
 
-  field(): Field {
-    const start = this.at;
+  /** Reads the next field; false at the end of the message. */
+  next(): boolean {
+    if (this.done) return false;
+    this.start = this.at;
     const tag = this.varint();
-    const number = Math.floor(tag / 8);
-    const wireType = tag % 8;
-    if (number === 0) throw new MalformedTile("field number 0");
-    let from = start;
-    switch (wireType) {
+    this.number = Math.floor(tag / 8);
+    this.wireType = tag % 8;
+    if (this.number === 0) throw new MalformedTile("field number 0");
+    this.from = this.start;
+    switch (this.wireType) {
       case VARINT:
-        this.varint();
+        this.value = this.varint();
         break;
       case FIXED64:
         this.#skip(8);
         break;
       case BYTES: {
         const length = this.varint();
-        from = this.at;
+        this.from = this.at;
         this.#skip(length);
         break;
       }
@@ -95,17 +106,11 @@ class Reader {
         this.#skip(4);
         break;
       default:
-        throw new MalformedTile(`unsupported wire type ${wireType}`);
+        throw new MalformedTile(`unsupported wire type ${this.wireType}`);
     }
-    return { number, wireType, start, from, end: this.at };
+    this.to = this.at;
+    return true;
   }
-}
-
-function fieldsOf(buf: Uint8Array, from: number, end: number): Field[] {
-  const reader = new Reader(buf, from, end);
-  const out: Field[] = [];
-  while (!reader.done) out.push(reader.field());
-  return out;
 }
 
 function varintLength(value: number): number {
@@ -148,167 +153,180 @@ class Writer {
   }
 }
 
-/** One feature's rewrite: its kept tags as (new key, old value) pairs in
- *  `pairs[pairsFrom..pairsTo]`, and the sizes they come to. */
-interface FeaturePlan {
-  field: Field;
-  pairsFrom: number;
-  pairsTo: number;
-  tagsLength: number;
-  length: number;
-}
-
-interface LayerPlan {
-  fields: Field[];
-  keptKey: boolean[];
+/** One layer's rewrite: the layer's span in the tile and two tables. */
+class LayerCut {
+  readonly #buf: Uint8Array;
+  readonly #from: number;
+  readonly #end: number;
+  readonly #feature: Fields;
+  readonly #packed: Fields;
+  /** Old key index → new one, or -1 for a dropped key. */
+  readonly #newKey: Int32Array;
   /** Old value index → new one, or -1 for a value no kept tag names. */
-  valueIndex: Int32Array;
-  features: FeaturePlan[];
-  pairs: number[];
-  length: number;
-}
+  readonly #newValue: Int32Array;
+  /** The layer's payload length once cut. */
+  readonly length: number;
 
-function tagsOf(buf: Uint8Array, f: Field, into: number[]): void {
-  if (f.wireType === VARINT) {
-    const reader = new Reader(buf, f.start, f.end);
-    reader.varint();
-    into.push(reader.varint());
-    return;
-  }
-  // Packed, as the spec has it; a proto2 reader accepts the one above too.
-  if (f.wireType !== BYTES) throw new MalformedTile("tags of an unexpected wire type");
-  const reader = new Reader(buf, f.from, f.end);
-  while (!reader.done) into.push(reader.varint());
-}
+  constructor(buf: Uint8Array, from: number, end: number, keep: ReadonlySet<string>) {
+    this.#buf = buf;
+    this.#from = from;
+    this.#end = end;
+    this.#feature = new Fields(buf);
+    this.#packed = new Fields(buf);
+    const layer = new Fields(buf);
 
-function planLayer(buf: Uint8Array, layer: Field, keep: ReadonlySet<string>): LayerPlan {
-  const fields = fieldsOf(buf, layer.from, layer.end);
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-
-  const keptKey: boolean[] = [];
-  const newKey: number[] = [];
-  let keptKeys = 0;
-  let valueCount = 0;
-  for (const f of fields) {
-    if (f.number === LAYER_KEY) {
-      if (f.wireType !== BYTES) throw new MalformedTile("key of an unexpected wire type");
-      let name: string;
-      try {
-        name = decoder.decode(buf.subarray(f.from, f.end));
-      } catch {
-        throw new MalformedTile("key is not UTF-8");
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    const newKey: number[] = [];
+    let keptKeys = 0;
+    let valueCount = 0;
+    for (layer.reset(from, end); layer.next(); ) {
+      if (layer.number === LAYER_KEY) {
+        if (layer.wireType !== BYTES) throw new MalformedTile("key of an unexpected wire type");
+        let name: string;
+        try {
+          name = decoder.decode(buf.subarray(layer.from, layer.to));
+        } catch {
+          throw new MalformedTile("key is not UTF-8");
+        }
+        newKey.push(keep.has(name) ? keptKeys++ : -1);
+      } else if (layer.number === LAYER_VALUE) {
+        if (layer.wireType !== BYTES) throw new MalformedTile("value of an unexpected wire type");
+        valueCount++;
+      } else if (layer.number === LAYER_FEATURE && layer.wireType !== BYTES) {
+        throw new MalformedTile("feature of an unexpected wire type");
       }
-      const kept = keep.has(name);
-      newKey.push(kept ? keptKeys++ : -1);
-      keptKey.push(kept);
-    } else if (f.number === LAYER_VALUE) {
-      if (f.wireType !== BYTES) throw new MalformedTile("value of an unexpected wire type");
-      valueCount++;
     }
-  }
+    this.#newKey = Int32Array.from(newKey);
 
-  const used = new Uint8Array(valueCount);
-  const pairs: number[] = [];
-  const features: FeaturePlan[] = [];
-  const tags: number[] = [];
-  for (const f of fields) {
-    if (f.number !== LAYER_FEATURE) continue;
-    if (f.wireType !== BYTES) throw new MalformedTile("feature of an unexpected wire type");
-    tags.length = 0;
-    for (const t of fieldsOf(buf, f.from, f.end)) if (t.number === FEATURE_TAGS) tagsOf(buf, t, tags);
-    if (tags.length % 2 !== 0) throw new MalformedTile("odd number of tags");
-    const pairsFrom = pairs.length;
-    for (let i = 0; i < tags.length; i += 2) {
-      const key = tags[i];
-      const value = tags[i + 1];
-      if (key >= newKey.length) throw new MalformedTile(`tag names key ${key} of ${newKey.length}`);
+    // A value a kept tag names is marked 0, then the marked are numbered
+    // in order: values keep their order, so a new index is a rank.
+    this.#newValue = new Int32Array(valueCount).fill(-1);
+    const keyCount = newKey.length;
+    const mark = (key: number, value: number) => {
+      if (key >= keyCount) throw new MalformedTile(`tag names key ${key} of ${keyCount}`);
       if (value >= valueCount) throw new MalformedTile(`tag names value ${value} of ${valueCount}`);
-      if (newKey[key] < 0) continue;
-      pairs.push(newKey[key], value);
-      used[value] = 1;
+      if (this.#newKey[key] >= 0) this.#newValue[value] = 0;
+    };
+    for (layer.reset(from, end); layer.next(); ) {
+      if (layer.number === LAYER_FEATURE) this.#eachTag(layer.from, layer.to, mark);
     }
-    features.push({ field: f, pairsFrom, pairsTo: pairs.length, tagsLength: 0, length: 0 });
+    let rank = 0;
+    for (let v = 0; v < valueCount; v++) if (this.#newValue[v] === 0) this.#newValue[v] = rank++;
+
+    let length = 0;
+    let keyAt = 0;
+    let valueAt = 0;
+    for (layer.reset(from, end); layer.next(); ) {
+      if (layer.number === LAYER_FEATURE) {
+        const tagsLength = this.#tagsLength(layer.from, layer.to);
+        length += messageLength(this.#featureLength(layer.from, layer.to, tagsLength));
+      }
+      else if (layer.number === LAYER_KEY) length += this.#newKey[keyAt++] >= 0 ? layer.length : 0;
+      else if (layer.number === LAYER_VALUE) length += this.#newValue[valueAt++] >= 0 ? layer.length : 0;
+      else length += layer.length;
+    }
+    this.length = length;
   }
 
-  // Values keep their order, so a value's new index is its rank among the kept.
-  const valueIndex = new Int32Array(valueCount).fill(-1);
-  let rank = 0;
-  for (let v = 0; v < valueCount; v++) if (used[v]) valueIndex[v] = rank++;
-
-  for (const p of features) {
-    let tagsLength = 0;
-    for (let i = p.pairsFrom; i < p.pairsTo; i += 2) {
-      tagsLength += varintLength(pairs[i]) + varintLength(valueIndex[pairs[i + 1]]);
+  /** Calls `visit` with each (key, value) pair of the feature at
+   *  `from..to`, across however many tags fields it has. */
+  #eachTag(from: number, to: number, visit: (key: number, value: number) => void): void {
+    const feature = this.#feature.reset(from, to);
+    let key = -1;
+    const take = (n: number) => {
+      if (key < 0) key = n;
+      else {
+        visit(key, n);
+        key = -1;
+      }
+    };
+    while (feature.next()) {
+      if (feature.number !== FEATURE_TAGS) continue;
+      if (feature.wireType === VARINT) take(feature.value);
+      // Packed, as the spec has it; a proto2 reader accepts the one above too.
+      else if (feature.wireType === BYTES) {
+        for (const packed = this.#packed.reset(feature.from, feature.to); !packed.done; ) take(packed.varint());
+      } else throw new MalformedTile("tags of an unexpected wire type");
     }
+    if (key >= 0) throw new MalformedTile("odd number of tags");
+  }
+
+  #tagsLength(from: number, to: number): number {
+    let length = 0;
+    this.#eachTag(from, to, (key, value) => {
+      const k = this.#newKey[key];
+      if (k >= 0) length += varintLength(k) + varintLength(this.#newValue[value]);
+    });
+    return length;
+  }
+
+  #featureLength(from: number, to: number, tagsLength: number): number {
     let length = tagsLength > 0 ? messageLength(tagsLength) : 0;
-    for (const t of fieldsOf(buf, p.field.from, p.field.end)) {
-      if (t.number !== FEATURE_TAGS) length += t.end - t.start;
+    for (const feature = this.#feature.reset(from, to); feature.next(); ) {
+      if (feature.number !== FEATURE_TAGS) length += feature.length;
     }
-    p.tagsLength = tagsLength;
-    p.length = length;
+    return length;
   }
 
-  let length = 0;
-  let keyAt = 0;
-  let valueAt = 0;
-  let featureAt = 0;
-  for (const f of fields) {
-    if (f.number === LAYER_FEATURE) length += messageLength(features[featureAt++].length);
-    else if (f.number === LAYER_KEY) length += keptKey[keyAt++] ? f.end - f.start : 0;
-    else if (f.number === LAYER_VALUE) length += valueIndex[valueAt++] >= 0 ? f.end - f.start : 0;
-    else length += f.end - f.start;
-  }
-  return { fields, keptKey, valueIndex, features, pairs, length };
-}
-
-function writeFeature(w: Writer, buf: Uint8Array, p: FeaturePlan, plan: LayerPlan): void {
-  w.header(LAYER_FEATURE, p.length);
-  let wroteTags = false;
-  for (const t of fieldsOf(buf, p.field.from, p.field.end)) {
-    if (t.number !== FEATURE_TAGS) {
-      w.copy(buf, t.start, t.end);
-      continue;
-    }
-    if (wroteTags || p.tagsLength === 0) continue;
-    wroteTags = true;
-    w.header(FEATURE_TAGS, p.tagsLength);
-    for (let i = p.pairsFrom; i < p.pairsTo; i += 2) {
-      w.varint(plan.pairs[i]);
-      w.varint(plan.valueIndex[plan.pairs[i + 1]]);
+  write(w: Writer): void {
+    w.header(TILE_LAYER, this.length);
+    const layer = new Fields(this.#buf);
+    let keyAt = 0;
+    let valueAt = 0;
+    for (layer.reset(this.#from, this.#end); layer.next(); ) {
+      if (layer.number === LAYER_FEATURE) this.#writeFeature(w, layer.from, layer.to);
+      else if (layer.number === LAYER_KEY) {
+        if (this.#newKey[keyAt++] >= 0) w.copy(this.#buf, layer.start, layer.to);
+      } else if (layer.number === LAYER_VALUE) {
+        if (this.#newValue[valueAt++] >= 0) w.copy(this.#buf, layer.start, layer.to);
+      } else w.copy(this.#buf, layer.start, layer.to);
     }
   }
-}
 
-function writeLayer(w: Writer, buf: Uint8Array, plan: LayerPlan): void {
-  w.header(TILE_LAYER, plan.length);
-  let keyAt = 0;
-  let valueAt = 0;
-  let featureAt = 0;
-  for (const f of plan.fields) {
-    if (f.number === LAYER_FEATURE) writeFeature(w, buf, plan.features[featureAt++], plan);
-    else if (f.number === LAYER_KEY) {
-      if (plan.keptKey[keyAt++]) w.copy(buf, f.start, f.end);
-    } else if (f.number === LAYER_VALUE) {
-      if (plan.valueIndex[valueAt++] >= 0) w.copy(buf, f.start, f.end);
-    } else w.copy(buf, f.start, f.end);
+  /** The kept tags go where the feature's first tags field was. */
+  #writeFeature(w: Writer, from: number, to: number): void {
+    const tagsLength = this.#tagsLength(from, to);
+    w.header(LAYER_FEATURE, this.#featureLength(from, to, tagsLength));
+    let wroteTags = false;
+    // Its own walker: #eachTag below resets the shared one.
+    for (const feature = new Fields(this.#buf).reset(from, to); feature.next(); ) {
+      if (feature.number !== FEATURE_TAGS) w.copy(this.#buf, feature.start, feature.to);
+      else if (!wroteTags && tagsLength > 0) {
+        wroteTags = true;
+        w.header(FEATURE_TAGS, tagsLength);
+        this.#eachTag(from, to, (key, value) => {
+          const k = this.#newKey[key];
+          if (k < 0) return;
+          w.varint(k);
+          w.varint(this.#newValue[value]);
+        });
+      }
+    }
   }
 }
 
 /** `tile` with only the properties named in `keep`, in every layer. Throws
  *  `MalformedTile` if `tile` cannot be read as a vector tile. */
 export function keepProperties(tile: Uint8Array, keep: ReadonlySet<string>): Uint8Array {
-  const parts = fieldsOf(tile, 0, tile.length).map((f) => {
-    if (f.number !== TILE_LAYER) return { field: f, layer: null };
-    if (f.wireType !== BYTES) throw new MalformedTile("layer of an unexpected wire type");
-    return { field: f, layer: planLayer(tile, f, keep) };
-  });
+  const top = new Fields(tile);
+  const layers: LayerCut[] = [];
   let length = 0;
-  for (const p of parts) length += p.layer ? messageLength(p.layer.length) : p.field.end - p.field.start;
+  for (top.reset(0, tile.length); top.next(); ) {
+    if (top.number !== TILE_LAYER) {
+      length += top.length;
+      continue;
+    }
+    if (top.wireType !== BYTES) throw new MalformedTile("layer of an unexpected wire type");
+    const layer = new LayerCut(tile, top.from, top.to, keep);
+    layers.push(layer);
+    length += messageLength(layer.length);
+  }
 
   const w = new Writer(length);
-  for (const p of parts) {
-    if (p.layer) writeLayer(w, tile, p.layer);
-    else w.copy(tile, p.field.start, p.field.end);
+  let layerAt = 0;
+  for (top.reset(0, tile.length); top.next(); ) {
+    if (top.number === TILE_LAYER) layers[layerAt++].write(w);
+    else w.copy(tile, top.start, top.to);
   }
   return w.out;
 }
