@@ -11,7 +11,7 @@ import { build } from "esbuild";
 import { Miniflare } from "miniflare";
 
 const entry = `
-import { handleOvertureTile } from "./src/overture.ts";
+import { handleOvertureTile, OVERTURE_TILESETS_BY_ID } from "./src/overture.ts";
 const realMatch = caches.default.match.bind(caches.default);
 export default {
   async fetch(request, env, ctx) {
@@ -30,8 +30,10 @@ export default {
       const hit = await realMatch(key);
       return hit ? new Response(await hit.text()) : new Response(null, { status: 404 });
     }
-    const [, theme, z, x, y] = url.pathname.split("/");
-    return handleOvertureTile(ctx, theme, { z: Number(z), x: Number(x), y: Number(y) });
+    // A tileset id, or a bare theme for its full tiles.
+    const [, name, z, x, y] = url.pathname.split("/");
+    const tileset = OVERTURE_TILESETS_BY_ID.get(name) ?? { theme: name };
+    return handleOvertureTile(ctx, tileset, { z: Number(z), x: Number(x), y: Number(y) });
   },
 };`;
 

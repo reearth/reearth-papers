@@ -37,6 +37,7 @@ import {
   TILE_CACHE_CONTROL,
   tileCacheKey,
 } from "./overture_cache.js";
+import { keepProperties, MalformedTile } from "./mvt_properties.js";
 import { headerSafeHtml } from "./render_cache.js";
 
 // Overture ships monthly releases and the version is part of the S3
@@ -98,12 +99,48 @@ export interface OvertureTileset {
   /** Native max zoom (the archive's header maxZoom); clients overzoom. */
   maxzoom: number;
   layers: readonly OvertureLayer[];
+  /** Set on a tileset that serves `theme`'s tiles with fewer properties. */
+  variant?: OvertureVariant;
 }
+
+/** A fixed cut of a theme's tiles that keeps only `fields`, in every
+ *  layer. Its tiles are cached under `name`, beside the theme's full ones.
+ *  `fields` also goes out as each layer's TileJSON `fields`, so the
+ *  document says exactly what the tiles hold. */
+export interface OvertureVariant {
+  name: string;
+  fields: Readonly<Record<string, "String" | "Number">>;
+}
+
+/** What a map needs to draw and label a place and open its card: its
+ *  GERS id and version, names, category, confidence, whether it is open,
+ *  its address, website and brand. A JSON-encoded property is a String.
+ *
+ *  Left out: `sources` (Overture's provenance per property, two thirds of
+ *  a city tile's bytes) and the contact details `phones`, `emails` and
+ *  `socials`. Measured over ten z14 city tiles of 2026-11-18.0, those four
+ *  were 71% of the bytes. */
+const PLACES_SLIM: OvertureVariant = {
+  name: "slim",
+  fields: {
+    id: "String",
+    version: "Number",
+    "@name": "String",
+    names: "String",
+    basic_category: "String",
+    taxonomy: "String",
+    confidence: "Number",
+    operating_status: "String",
+    addresses: "String",
+    websites: "String",
+    brand: "String",
+  },
+};
 
 // Layer ids, zoom ranges and theme zoom caps were read from the live
 // 2026-06-17.0 archives' PMTiles metadata. The `addresses` theme (z14
 // only, hundreds of millions of points) is intentionally omitted.
-export const OVERTURE_TILESETS: readonly OvertureTileset[] = [
+const THEME_TILESETS: readonly OvertureTileset[] = [
   {
     id: "overture_base",
     catalogId: "overture-base",
@@ -204,6 +241,28 @@ export const OVERTURE_TILESETS: readonly OvertureTileset[] = [
       },
     ],
   },
+];
+
+// The variants are derived from their theme's entry rather than written
+// out, so `scripts/overture-release.mjs` keeps finding one literal per theme
+// and a bump moves the variant's zooms with the theme's.
+export const OVERTURE_TILESETS: readonly OvertureTileset[] = [
+  ...THEME_TILESETS,
+  ...THEME_TILESETS.filter((t) => t.theme === "places").map(
+    (places): OvertureTileset => ({
+      ...places,
+      id: "overture_places_slim",
+      catalogId: "overture-places-slim",
+      name: "Overture — places (slim)",
+      catalogName: "Overture Places (slim)",
+      description:
+        "The Overture places tiles without the per-property sources and the " +
+        "phone, email and social links: names, categories, confidence, " +
+        "status, address, website and brand. About a third of the bytes. " +
+        "z14 only.",
+      variant: PLACES_SLIM,
+    }),
+  ),
 ];
 
 export const OVERTURE_TILESETS_BY_ID: ReadonlyMap<string, OvertureTileset> = new Map(
@@ -368,9 +427,10 @@ async function readTile(
 
 export async function handleOvertureTile(
   ctx: ExecutionContext,
-  theme: string,
+  tileset: Pick<OvertureTileset, "theme" | "variant">,
   match: { z: number; x: number; y: number },
 ): Promise<Response> {
+  const { theme, variant } = tileset;
   // A Worker's clock only moves on I/O, and every step timed here is I/O,
   // so these spans are real. Tile decompression is CPU and lands in none.
   const t0 = Date.now();
@@ -380,18 +440,26 @@ export async function handleOvertureTile(
   // and the answer comes from a newer one, it is stored under the old key,
   // which only an isolate still resolving the old release looks up, and
   // that isolate would fall over to the same answer.
-  const key = tileCacheKey({ theme, release: listed, ...match });
-  const response = await serveCachedTile(caches.default, ctx, key, async () => {
-    try {
-      return await readTile(theme, listed, match);
-    } catch (e) {
-      if (!(e instanceof ArchiveGone)) throw e;
-      const fresh = await replaceGoneRelease(listed);
-      if (!fresh) throw e;
-      console.warn(`overture: ${listed} unreadable (${e.message}); serving ${fresh}`);
-      return readTile(theme, fresh, match); // if this fails too, the failure is real
-    }
-  });
+  const address = { theme, release: listed, ...match };
+  const full = () =>
+    serveCachedTile(caches.default, ctx, tileCacheKey(address), async () => {
+      try {
+        return await readTile(theme, listed, match);
+      } catch (e) {
+        if (!(e instanceof ArchiveGone)) throw e;
+        const fresh = await replaceGoneRelease(listed);
+        if (!fresh) throw e;
+        console.warn(`overture: ${listed} unreadable (${e.message}); serving ${fresh}`);
+        return readTile(theme, fresh, match); // if this fails too, the failure is real
+      }
+    });
+  // A variant is cut from the full tile, which comes from the edge when it
+  // is there, so the bucket is read once for both.
+  const response = variant
+    ? await serveCachedTile(caches.default, ctx, tileCacheKey({ ...address, variant: variant.name }), () =>
+        cut(full, variant),
+      )
+    : await full();
 
   // `release` is the release lookup; the rest is the produce step's, and
   // absent on a hit.
@@ -400,5 +468,25 @@ export async function handleOvertureTile(
     "server-timing",
     `release;dur=${tr - t0}${produced ? `, ${produced}` : ""}, total;dur=${Date.now() - t0}`,
   );
+  return response;
+}
+
+/** The full tile with only `variant`'s fields. Anything but a 200 from the
+ *  full tile is passed on as it is, and a tile that cannot be read is a
+ *  502: neither is stored. */
+async function cut(full: () => Promise<Response>, variant: OvertureVariant): Promise<Response> {
+  const source = await full();
+  if (source.status !== 200) return source;
+  let bytes: Uint8Array;
+  try {
+    const tile = new Uint8Array(await source.arrayBuffer());
+    bytes = keepProperties(tile, new Set(Object.keys(variant.fields)));
+  } catch (e) {
+    if (!(e instanceof MalformedTile)) throw e;
+    console.warn(`overture: cannot cut ${variant.name} from a malformed tile (${e.message})`);
+    return new Response("malformed upstream tile", { status: 502 });
+  }
+  const response = new Response(bytes, source);
+  response.headers.delete("x-papers-cache");
   return response;
 }

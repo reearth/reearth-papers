@@ -48,6 +48,7 @@ All responses are CORS-open (`access-control-allow-origin: *`).
 | `overture_base` | Overture Maps base (land, land cover/use, water, bathymetry, infrastructure) | `mvt` | 13 | — | ODbL / CDLA-Permissive-2.0 (per theme) |
 | `overture_buildings` | Overture Maps buildings (footprints + 3D parts) | `mvt` | 14 | — | ODbL |
 | `overture_places` | Overture Maps places (POI points) | `mvt` | 14 | — | CDLA-Permissive-2.0 |
+| `overture_places_slim` | The same places without per-property sources and phone, email and social links (about a third of the bytes) | `mvt` | 14 | — | CDLA-Permissive-2.0 |
 | `overture_transportation` | Overture Maps transportation (road/rail/path segments, connectors) | `mvt` | 14 | — | ODbL |
 | `overture_divisions` | Overture Maps divisions (division points, areas, boundaries) | `mvt` | 12 | — | ODbL |
 | `watercolor` | Stamen Watercolor (frozen historical set) | `jpg` | 18 | `watercolor.pmtiles` | CC BY 4.0 |

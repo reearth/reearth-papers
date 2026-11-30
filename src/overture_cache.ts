@@ -34,10 +34,12 @@ const UNVERSIONED_TTL_S = 60 * 60;
 export const TILE_CACHE_CONTROL = "public, max-age=3600, stale-while-revalidate=86400";
 
 /** One tile of one theme's archive in one release: everything that decides
- *  its bytes. `theme` comes from the tileset registry and z/x/y from the
- *  route's digit groups. */
+ *  its bytes. `theme` and `variant` come from the tileset registry and
+ *  z/x/y from the route's digit groups. */
 export interface TileAddress {
   theme: string;
+  /** The variant's name, for a tile cut from the theme's (see overture.ts). */
+  variant?: string;
   release: string;
   z: number;
   x: number;
@@ -45,7 +47,8 @@ export interface TileAddress {
 }
 
 export function tileCacheKey(a: TileAddress): Request {
-  return new Request(`${CACHE_ORIGIN}/tile/${a.release}/${a.theme}/${a.z}/${a.x}/${a.y}.mvt`);
+  const tileset = a.variant ? `${a.theme}/${a.variant}` : a.theme;
+  return new Request(`${CACHE_ORIGIN}/tile/${a.release}/${tileset}/${a.z}/${a.x}/${a.y}.mvt`);
 }
 
 /** Where the newest release is kept, so a cold isolate need not list the

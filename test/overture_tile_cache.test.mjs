@@ -55,6 +55,17 @@ test("the key is the tile address alone", () => {
   }
 });
 
+test("a variant's tile has its own key, and no request text reaches it", () => {
+  const slim = new URL(tileCacheKey({ ...address, variant: "slim" }).url);
+  assert.notEqual(slim.href, tileCacheKey(address).url);
+  assert.equal(slim.search, "");
+  assert.equal(tileCacheKey({ ...address, variant: "slim" }).url, slim.href);
+  for (const field of ["theme", "release", "z", "x", "y", "variant"]) {
+    const other = { ...address, variant: "slim", [field]: ["theme", "release", "variant"].includes(field) ? "other" : 1 };
+    assert.notEqual(tileCacheKey(other).url, slim.href, `${field} is part of the key`);
+  }
+});
+
 test("a new release does not see the old release's tiles", async () => {
   const cache = fakeCache();
   const ctx = fakeCtx();

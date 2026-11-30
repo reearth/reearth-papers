@@ -569,6 +569,20 @@ the leaf directories (`dir`) and the tile's bytes (`tile`).
 `node scripts/overture-cache-check.mjs --base=...` checks a running
 worker.
 
+**`/overture_places_slim` is cut from the places tile, not read on its
+own.** A city-centre places tile is 3 to 39 MB, and about 70% of that is
+four properties a map does not draw: `sources` (Overture's provenance per
+property), `phones`, `emails` and `socials`. The slim tileset keeps the
+fields listed in `PLACES_SLIM` in `src/overture.ts`, and its TileJSON names
+them in `fields`. A slim tile is cut from the full one, taken from the edge
+when it is there, and kept at the edge under its own key (the variant's
+name beside the theme), so the cut runs once per tile per colo and the
+bucket is read once for both. The cut works on the protobuf directly
+(`src/mvt_properties.ts`): geometry, ids and kept values are copied as the
+bytes they were. A tile it cannot read is a 502 and nothing is kept. Which
+fields a variant keeps is fixed by the server: a field list from the query
+string would be a cache key a caller could split.
+
 `OVERTURE_RELEASE` is still in the file, but only as the release its
 layer metadata was read from (and the fallback if the bucket can't be
 listed). That metadata does drift — `building`'s minzoom went 6 → 4 in
