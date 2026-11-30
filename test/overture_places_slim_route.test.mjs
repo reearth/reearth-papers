@@ -2,6 +2,7 @@
 // the full one, kept under its own key, and the full route is unchanged.
 
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
 import { zxyToTileId } from "pmtiles";
@@ -221,4 +222,19 @@ test("a tile the archive lacks is a 204 on the slim route too, and is not kept",
     assert.deepEqual([r.status, r.cache, r.body.length], [204, "miss", 0]);
   }
   assert.equal(await isolate.edgeEntry(slimKey(ABSENT)), null);
+});
+
+test("the slim tileset's description and README row name every property it keeps", async (t) => {
+  const colo = await edge(bucket());
+  t.after(() => colo.close());
+  const isolate = await colo.isolate();
+  const tileset = await (await isolate.get("/tileset?id=overture_places_slim")).json();
+  assert.deepEqual(Object.keys(tileset.variant.fields).sort(), [...SLIM_FIELDS].sort());
+  const readme = (await readFile(new URL("../README.md", import.meta.url), "utf8"))
+    .split("\n")
+    .find((line) => line.startsWith("| `overture_places_slim` |"));
+  for (const [where, text] of [["description", tileset.description], ["README", readme]]) {
+    assert.match(text, /keeping only/, `${where} says the list is all that is kept`);
+    for (const field of SLIM_FIELDS) assert.ok(text.includes(field), `${where} names ${field}`);
+  }
 });

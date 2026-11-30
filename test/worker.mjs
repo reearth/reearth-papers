@@ -21,6 +21,7 @@ export default {
       if (delay && new URL(key.url ?? key).pathname.includes("/tile/")) await scheduler.wait(delay);
       return realMatch(key, ...rest);
     };
+    if (url.pathname === "/tileset") return Response.json(OVERTURE_TILESETS_BY_ID.get(url.searchParams.get("id")));
     if (url.pathname === "/edge") {
       const key = url.searchParams.get("key");
       if (request.method === "PUT") {

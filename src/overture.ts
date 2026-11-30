@@ -120,10 +120,11 @@ export interface OvertureVariant {
  *  GERS id and version, names, category, confidence, whether it is open,
  *  its address, website and brand. A JSON-encoded property is a String.
  *
- *  Left out: `sources` (Overture's provenance per property, two thirds of
- *  a city tile's bytes) and the contact details `phones`, `emails` and
- *  `socials`. Measured over ten z14 city tiles of 2026-11-18.0, those four
- *  were 71% of the bytes. */
+ *  Only these are kept: any other property, including one a later release
+ *  adds, is dropped. Of today's, that is `sources` (Overture's provenance
+ *  per property, two thirds of a city tile's bytes) and the contact
+ *  details `phones`, `emails` and `socials`; measured over ten z14 city
+ *  tiles of 2026-11-18.0, those four were 71% of the bytes. */
 const PLACES_SLIM: OvertureVariant = {
   name: "slim",
   fields: {
@@ -260,10 +261,9 @@ export const OVERTURE_TILESETS: readonly OvertureTileset[] = [
       name: "Overture — places (slim)",
       catalogName: "Overture Places (slim)",
       description:
-        "The Overture places tiles without the per-property sources and the " +
-        "phone, email and social links: names, categories, confidence, " +
-        "status, address, website and brand. About a third of the bytes. " +
-        "z14 only.",
+        "The Overture places tiles keeping only these properties: " +
+        `${Object.keys(PLACES_SLIM.fields).join(", ")}. ` +
+        "About 29% of the bytes. z14 only.",
       variant: PLACES_SLIM,
     }),
   ),
