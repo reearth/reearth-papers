@@ -143,3 +143,57 @@ export function bucketFetch(objects) {
   };
   return { fetch, requests };
 }
+
+const bigVarint = (n) => {
+  const out = [];
+  let v = BigInt(n);
+  while (v >= 0x80n) {
+    out.push(Number(v & 0x7fn) | 0x80);
+    v >>= 7n;
+  }
+  out.push(Number(v));
+  return out;
+};
+const bytesField = (number, payload) => [...bigVarint(number * 8 + 2), ...bigVarint(payload.length), ...payload];
+const varintField = (number, value) => [...bigVarint(number * 8), ...bigVarint(value)];
+const utf8 = (s) => [...new TextEncoder().encode(s)];
+
+/** One MVT `Value` message. `v` is `{ string }`, `{ double }`, `{ uint }`,
+ *  `{ sint }` or `{ bool }`. */
+function valueMessage(v) {
+  if ("string" in v) return bytesField(1, utf8(v.string));
+  if ("double" in v) {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setFloat64(0, v.double, true);
+    return [...bigVarint(3 * 8 + 1), ...b];
+  }
+  if ("uint" in v) return varintField(5, v.uint);
+  if ("sint" in v) return varintField(6, (BigInt(v.sint) << 1n) ^ (BigInt(v.sint) >> 63n));
+  if ("bool" in v) return varintField(7, v.bool ? 1 : 0);
+  throw new Error(`unknown value ${JSON.stringify(v)}`);
+}
+
+/** A vector tile from `layers`, written field by field as the spec lays
+ *  them out. Each feature names its tags as indices into its layer's `keys`
+ *  and `values`; `unpackedTags` writes them one varint per field. */
+export function vectorTile(layers) {
+  const tile = [];
+  for (const l of layers) {
+    const body = [...bytesField(1, utf8(l.name))];
+    for (const f of l.features) {
+      const feature = [];
+      if (f.id !== undefined) feature.push(...varintField(1, f.id));
+      if (f.unpackedTags) for (const t of f.tags) feature.push(...varintField(2, t));
+      else if (f.tags.length) feature.push(...bytesField(2, f.tags.flatMap(bigVarint)));
+      feature.push(...varintField(3, f.type));
+      feature.push(...bytesField(4, f.geometry.flatMap(bigVarint)));
+      body.push(...bytesField(2, feature));
+    }
+    for (const k of l.keys) body.push(...bytesField(3, utf8(k)));
+    for (const v of l.values) body.push(...bytesField(4, valueMessage(v)));
+    body.push(...varintField(5, l.extent ?? 4096));
+    body.push(...varintField(15, l.version ?? 2));
+    tile.push(...bytesField(3, body));
+  }
+  return new Uint8Array(tile);
+}
