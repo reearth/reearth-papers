@@ -579,9 +579,30 @@ when it is there, and kept at the edge under its own key (the variant's
 name beside the theme), so the cut runs once per tile per colo and the
 bucket is read once for both. The cut works on the protobuf directly
 (`src/mvt_properties.ts`): geometry, ids and kept values are copied as the
-bytes they were. A tile it cannot read is a 502 and nothing is kept. Which
-fields a variant keeps is fixed by the server: a field list from the query
-string would be a cache key a caller could split.
+bytes they were. Which fields a variant keeps is fixed by the server: a
+field list from the query string would be a cache key a caller could
+split.
+
+A slim tile is the cut's output and nothing else from the full one: its
+headers are the tile's own (`content-type`, the release, the attribution,
+the client TTL), never the edge's `age` or `cf-cache-status`. A tile the
+cut cannot read is a 502, and so is a full tile over
+`MAX_CUT_SOURCE_BYTES` (40 MiB). Either way the full tile is still kept
+under its own key, since the full route serves those bytes regardless,
+and nothing is kept under the slim key, so the next ask answers the same.
+
+The 40 MiB bound comes from the Worker's 128 MB. The cut holds the full
+tile, its output, and one integer per key and per value of a layer: its
+features are read again on each pass, never kept. On the 45 MB tile that
+`node scripts/mvt-cut-memory.mjs` builds, that is 2.2 MB of tables and
+4 MB of JS heap. Each `Response` made from a buffer is a copy of it and
+a `clone()` is not, so a tile goes into one `Response`, which is cloned
+to store it, and the full tile is stored only after the cut. A slim
+request that misses both entries then peaks at the full tile twice (the
+tile and the copy being stored) plus the slim tile: about 90 MB for the
+largest of ten city tiles measured (39.2 MB, its slim tile 29% of that),
+and about 96 MB at the bound. Reading and decompressing the full tile
+comes first and costs the full route the same.
 
 `OVERTURE_RELEASE` is still in the file, but only as the release its
 layer metadata was read from (and the fallback if the bucket can't be

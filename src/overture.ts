@@ -32,10 +32,14 @@ import { FetchSource, PMTiles } from "pmtiles";
 import {
   ArchiveGone,
   ArchiveSource,
+  deriveFromCachedTile,
+  type Produced,
   RELEASE_CACHE_KEY,
   serveCachedTile,
   TILE_CACHE_CONTROL,
   tileCacheKey,
+  type TileBytes,
+  tileHeaders,
 } from "./overture_cache.js";
 import { keepProperties, MalformedTile } from "./mvt_properties.js";
 import { headerSafeHtml } from "./render_cache.js";
@@ -385,7 +389,7 @@ async function readTile(
   theme: string,
   release: string,
   match: { z: number; x: number; y: number },
-): Promise<Response> {
+): Promise<Produced> {
   const archive = getArchive(release, theme);
   const t1 = Date.now();
   const header = await archive.pmtiles.getHeader();
@@ -411,8 +415,9 @@ async function readTile(
   // The archives are gzip-compressed, but `getZxy` returns
   // already-decompressed bytes (it consults the header's tileCompression
   // internally). Send raw with no Content-Encoding — see pmtiles.ts.
-  return new Response(tile.data, {
-    headers: {
+  return {
+    bytes: new Uint8Array(tile.data),
+    headers: new Headers({
       "content-type": "application/vnd.mapbox-vector-tile",
       "cache-control": TILE_CACHE_CONTROL,
       // Which release actually served this tile. Nothing pins it, so
@@ -421,8 +426,8 @@ async function readTile(
       "x-overture-release": release,
       "x-attribution": headerSafeHtml(OVERTURE_ATTRIBUTION),
       "server-timing": timing,
-    },
-  });
+    }),
+  };
 }
 
 export async function handleOvertureTile(
@@ -441,25 +446,24 @@ export async function handleOvertureTile(
   // which only an isolate still resolving the old release looks up, and
   // that isolate would fall over to the same answer.
   const address = { theme, release: listed, ...match };
-  const full = () =>
-    serveCachedTile(caches.default, ctx, tileCacheKey(address), async () => {
-      try {
-        return await readTile(theme, listed, match);
-      } catch (e) {
-        if (!(e instanceof ArchiveGone)) throw e;
-        const fresh = await replaceGoneRelease(listed);
-        if (!fresh) throw e;
-        console.warn(`overture: ${listed} unreadable (${e.message}); serving ${fresh}`);
-        return readTile(theme, fresh, match); // if this fails too, the failure is real
-      }
-    });
+  const read = async () => {
+    try {
+      return await readTile(theme, listed, match);
+    } catch (e) {
+      if (!(e instanceof ArchiveGone)) throw e;
+      const fresh = await replaceGoneRelease(listed);
+      if (!fresh) throw e;
+      console.warn(`overture: ${listed} unreadable (${e.message}); serving ${fresh}`);
+      return readTile(theme, fresh, match); // if this fails too, the failure is real
+    }
+  };
   // A variant is cut from the full tile, which comes from the edge when it
   // is there, so the bucket is read once for both.
   const response = variant
     ? await serveCachedTile(caches.default, ctx, tileCacheKey({ ...address, variant: variant.name }), () =>
-        cut(full, variant),
+        deriveFromCachedTile(caches.default, ctx, tileCacheKey(address), read, (full) => cut(full, variant)),
       )
-    : await full();
+    : await serveCachedTile(caches.default, ctx, tileCacheKey(address), read);
 
   // `release` is the release lookup; the rest is the produce step's, and
   // absent on a hit.
@@ -471,22 +475,31 @@ export async function handleOvertureTile(
   return response;
 }
 
-/** The full tile with only `variant`'s fields. Anything but a 200 from the
- *  full tile is passed on as it is, and a tile that cannot be read is a
- *  502: neither is stored. */
-async function cut(full: () => Promise<Response>, variant: OvertureVariant): Promise<Response> {
-  const source = await full();
-  if (source.status !== 200) return source;
+/** The largest full tile a variant is cut from. A slim request that
+ *  misses both entries peaks at the full tile twice plus the slim tile
+ *  (CONTRIBUTING.md section 9): about 96 MB of the Worker's 128 MB at
+ *  this bound, for a places tile whose slim tile is 29% of it. The largest
+ *  of ten city-centre places tiles measured was 39.2 MB. */
+const MAX_CUT_SOURCE_BYTES = 40 * 1024 * 1024;
+
+/** The full tile with only `variant`'s fields. A tile that cannot be read,
+ *  or is too large to cut safely, is a 502: an answer, so nothing is kept
+ *  under the variant's key. */
+function cut(full: TileBytes, variant: OvertureVariant): Produced {
+  if (full.bytes.byteLength > MAX_CUT_SOURCE_BYTES) {
+    console.warn(`overture: not cutting ${variant.name} from a ${full.bytes.byteLength}-byte tile`);
+    return new Response("upstream tile too large to cut", { status: 502 });
+  }
   let bytes: Uint8Array;
   try {
-    const tile = new Uint8Array(await source.arrayBuffer());
-    bytes = keepProperties(tile, new Set(Object.keys(variant.fields)));
+    bytes = keepProperties(full.bytes, new Set(Object.keys(variant.fields)));
   } catch (e) {
     if (!(e instanceof MalformedTile)) throw e;
     console.warn(`overture: cannot cut ${variant.name} from a malformed tile (${e.message})`);
     return new Response("malformed upstream tile", { status: 502 });
   }
-  const response = new Response(bytes, source);
-  response.headers.delete("x-papers-cache");
-  return response;
+  const headers = tileHeaders(full.headers);
+  const timing = full.headers.get("server-timing");
+  if (timing) headers.set("server-timing", timing);
+  return { bytes, headers };
 }

@@ -7,14 +7,15 @@ import { fakeCache, fakeCtx } from "./fakes.mjs";
 const address = { theme: "buildings", release: "2026-11-18.0", z: 14, x: 11796, y: 6808 };
 
 function tile(bytes = new Uint8Array([1, 2, 3])) {
-  return new Response(bytes, {
-    headers: {
+  return {
+    bytes,
+    headers: new Headers({
       "content-type": "application/vnd.mapbox-vector-tile",
       "cache-control": TILE_CACHE_CONTROL,
       "x-overture-release": address.release,
       "server-timing": "tile;dur=900",
-    },
-  });
+    }),
+  };
 }
 
 async function serve(cache, ctx, produce, a = address) {

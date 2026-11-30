@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { zxyToTileId } from "pmtiles";
 
 import { keepProperties } from "../src/mvt_properties.ts";
-import { tileCacheKey } from "../src/overture_cache.ts";
+import { TILE_CACHE_CONTROL, tileCacheKey } from "../src/overture_cache.ts";
 import { bucketFetch, pmtilesArchive, vectorTile } from "./fakes.mjs";
 import { edge } from "./worker.mjs";
 
@@ -17,6 +17,7 @@ const ARCHIVE = `${BUCKET}/tiles/${RELEASE}/places.pmtiles`;
 
 const T1 = { z: 14, x: 4545, y: 6976 };
 const BROKEN = { z: 14, x: 4546, y: 6976 };
+const HUGE = { z: 14, x: 4547, y: 6976 };
 const ABSENT = { z: 14, x: 0, y: 0 };
 
 const SLIM_FIELDS = [
@@ -43,6 +44,29 @@ const full = vectorTile([
 ]);
 const broken = full.subarray(0, full.length - 5);
 
+/** A well-formed one-feature tile of just over `length` bytes, nearly all
+ *  of it one string value. */
+function tileOf(length) {
+  const varint = (v) => {
+    const out = [];
+    for (; v >= 0x80; v = Math.floor(v / 0x80)) out.push((v % 0x80) | 0x80);
+    return [...out, v];
+  };
+  const value = [0x0a, ...varint(length)];
+  const head = [
+    0x0a, 0x05, ...new TextEncoder().encode("place"),
+    0x12, 0x0b, 0x12, 0x02, 0x00, 0x00, 0x18, 0x01, 0x22, 0x03, 0x09, 0x02, 0x02,
+    0x1a, 0x02, ...new TextEncoder().encode("id"),
+    0x22, ...varint(value.length + length), ...value,
+  ];
+  const prefix = [0x1a, ...varint(head.length + length)];
+  const tile = new Uint8Array(prefix.length + head.length + length).fill(0x61);
+  tile.set([...prefix, ...head]);
+  return tile;
+}
+// MAX_CUT_SOURCE_BYTES in src/overture.ts, which only loads bundled.
+const huge = tileOf(40 * 1024 * 1024);
+
 const bucket = () =>
   bucketFetch(
     new Map([
@@ -52,6 +76,7 @@ const bucket = () =>
           bytes: pmtilesArchive([
             { tileId: zxyToTileId(T1.z, T1.x, T1.y), bytes: full },
             { tileId: zxyToTileId(BROKEN.z, BROKEN.x, BROKEN.y), bytes: broken },
+            { tileId: zxyToTileId(HUGE.z, HUGE.x, HUGE.y), bytes: huge },
           ]),
           etag: '"1"',
         },
@@ -61,6 +86,7 @@ const bucket = () =>
 
 const path = (tileset, t) => `/${tileset}/${t.z}/${t.x}/${t.y}`;
 const slimKey = (t) => tileCacheKey({ theme: "places", variant: "slim", release: RELEASE, ...t }).url;
+const fullKey = (t) => tileCacheKey({ theme: "places", release: RELEASE, ...t }).url;
 
 async function read(isolate, p) {
   const res = await isolate.get(p);
@@ -114,8 +140,9 @@ test("the full route still answers the archive's bytes, and a slim ask after it 
   assert.deepEqual([again.cache, again.body], ["hit", full]);
 });
 
-test("a malformed upstream tile is a 502 every time, and no slim entry is stored", async (t) => {
-  const colo = await edge(bucket());
+test("a malformed upstream tile is a 502 every time: the full tile is kept, no slim entry is", async (t) => {
+  const b = bucket();
+  const colo = await edge(b);
   t.after(() => colo.close());
   const isolate = await colo.isolate();
   for (let i = 0; i < 2; i++) {
@@ -123,8 +150,66 @@ test("a malformed upstream tile is a 502 every time, and no slim entry is stored
     assert.deepEqual([r.status, r.cache], [502, "miss"]);
   }
   assert.equal(await isolate.edgeEntry(slimKey(BROKEN)), null);
+  b.requests.length = 0;
+  const kept = await read(isolate, path("overture_places", BROKEN));
+  assert.deepEqual([kept.status, kept.cache, kept.body], [200, "hit", broken], "the full route serves the archive's bytes");
+  assert.deepEqual(b.requests, []);
   const good = await read(isolate, path("overture_places_slim", T1));
   assert.equal(good.status, 200, "the isolate still serves other tiles");
+});
+
+test("a tile too large to cut is a 502, and no slim entry is stored", async (t) => {
+  const colo = await edge(bucket());
+  t.after(() => colo.close());
+  const isolate = await colo.isolate();
+  const r = await read(isolate, path("overture_places_slim", HUGE));
+  assert.deepEqual([r.status, r.cache], [502, "miss"]);
+  assert.match(new TextDecoder().decode(r.body), /too large/);
+  assert.equal(await isolate.edgeEntry(slimKey(HUGE)), null);
+  const fullTile = await read(isolate, path("overture_places", HUGE));
+  assert.deepEqual([fullTile.status, fullTile.body.length], [200, huge.length]);
+});
+
+test("a slim tile cut from a full one at the edge carries the tile's headers, not the edge's", async (t) => {
+  const colo = await edge(bucket());
+  t.after(() => colo.close());
+  const isolate = await colo.isolate();
+  // As the edge answers a match: its own age, date and status on the entry.
+  await isolate.setEdgeEntry(fullKey(T1), full, {
+    "cache-control": "public, max-age=2592000",
+    "content-type": "application/vnd.mapbox-vector-tile",
+    "x-overture-release": RELEASE,
+    "x-attribution": "Overture",
+    age: "90000",
+    date: "Mon, 01 Jan 2024 00:00:00 GMT",
+    "cf-cache-status": "HIT",
+    "x-entry-only": "1",
+  });
+
+  for (const want of ["miss", "hit"]) {
+    const res = await isolate.get(path("overture_places_slim", T1));
+    await res.arrayBuffer();
+    assert.equal(res.status, 200);
+    const headers = Object.fromEntries(res.headers);
+    assert.match(headers["server-timing"], /^release;dur=\d+, total;dur=\d+$/);
+    delete headers["server-timing"];
+    delete headers["content-length"];
+    assert.deepEqual(headers, {
+      "cache-control": TILE_CACHE_CONTROL,
+      "content-type": "application/vnd.mapbox-vector-tile",
+      "x-attribution": "Overture",
+      "x-overture-release": RELEASE,
+      "x-papers-cache": want,
+    });
+  }
+  // Reading an entry back adds the edge's `age` and `cf-cache-status`
+  // again, so the entry is checked for what only a copy would carry.
+  const stored = await isolate.edgeEntryHeaders(slimKey(T1));
+  assert.ok(Number(stored.age) < 90000, `age ${stored.age} is the slim entry's own`);
+  assert.notEqual(stored.date, "Mon, 01 Jan 2024 00:00:00 GMT");
+  for (const name of ["x-entry-only", "server-timing", "x-papers-cache"]) {
+    assert.equal(stored[name], undefined, `${name} is not in the slim entry`);
+  }
 });
 
 test("a tile the archive lacks is a 204 on the slim route too, and is not kept", async (t) => {
