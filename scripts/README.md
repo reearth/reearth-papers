@@ -42,6 +42,24 @@ tiles slightly wrong — so run it when Overture publishes, or when a
 node scripts/overture-release.mjs [--bump] [--json]
 ```
 
+## overture-cache-check.mjs
+
+Checks the edge cache in front of the `/overture_*` routes against a
+running worker, local or deployed. A random central-Tokyo buildings tile
+is asked for twice, the second time with a cache-buster query, a cookie
+and forwarding headers: it must come back `x-papers-cache: hit` with the
+same bytes, since none of those may reach the cache key. A 404 (zoom the
+archive lacks), a 204 (tile it lacks) and a 500 (tile that cannot exist)
+are each asked for twice and must never come from the cache. Exits
+non-zero on any failure.
+
+```
+node scripts/overture-cache-check.mjs [--base=http://127.0.0.1:8787]
+```
+
+Against the deployed worker both asks have to reach the same colo, which
+they do from one machine; the Cache API is per colo.
+
 ## thumbnails.mjs
 
 Generates a thumbnail PNG for every raster tileset listed in the

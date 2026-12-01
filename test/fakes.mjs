@@ -1,0 +1,145 @@
+// Stand-ins for the Workers runtime pieces the cache code is handed.
+
+/** The Cache API as far as the code uses it: entries by URL, a copy out on
+ *  every match. */
+export function fakeCache() {
+  const entries = new Map();
+  return {
+    entries,
+    async match(request) {
+      const hit = entries.get(new Request(request).url);
+      return hit ? new Response(hit.bytes, { status: hit.status, headers: hit.headers }) : undefined;
+    },
+    async put(request, response) {
+      entries.set(new Request(request).url, {
+        status: response.status,
+        headers: new Headers(response.headers),
+        bytes: await response.arrayBuffer(),
+      });
+    },
+    async delete(request) {
+      return entries.delete(new Request(request).url);
+    },
+  };
+}
+
+/** An ExecutionContext whose waitUntil work can be awaited. */
+export function fakeCtx() {
+  const pending = [];
+  return {
+    waitUntil: (p) => pending.push(p),
+    settle: () => Promise.all(pending.splice(0)),
+  };
+}
+
+function varints(values) {
+  const out = [];
+  for (let v of values) {
+    while (v >= 0x80) {
+      out.push((v & 0x7f) | 0x80);
+      v = Math.floor(v / 0x80);
+    }
+    out.push(v);
+  }
+  return out;
+}
+
+function directory(entries) {
+  let lastId = 0;
+  const ids = entries.map((e) => {
+    const delta = e.tileId - lastId;
+    lastId = e.tileId;
+    return delta;
+  });
+  return new Uint8Array(
+    varints([
+      entries.length,
+      ...ids,
+      ...entries.map((e) => e.runLength),
+      ...entries.map((e) => e.length),
+      ...entries.map((e) => e.offset + 1),
+    ]),
+  );
+}
+
+/** A valid, uncompressed PMTiles v3 archive holding `tiles`, with one root
+ *  entry pointing at one leaf directory, so reading a tile takes a header
+ *  read, a leaf directory read and a tile read. Padded past the library's
+ *  16 KiB header read, as a real archive is. */
+export function pmtilesArchive(tiles, { minZoom = 0, maxZoom = 14 } = {}) {
+  const entries = [];
+  let dataLength = 0;
+  tiles = [...tiles].sort((a, b) => a.tileId - b.tileId);
+  for (const t of tiles) {
+    entries.push({ tileId: t.tileId, offset: dataLength, length: t.bytes.length, runLength: 1 });
+    dataLength += t.bytes.length;
+  }
+  const leaf = directory(entries);
+  const root = directory([{ tileId: 0, offset: 0, length: leaf.length, runLength: 0 }]);
+  const rootOffset = 127;
+  const leafOffset = rootOffset + root.length;
+  const dataOffset = leafOffset + leaf.length;
+
+  const archive = new Uint8Array(Math.max(dataOffset + dataLength, 32768));
+  const v = new DataView(archive.buffer);
+  archive.set(new TextEncoder().encode("PMTiles"), 0);
+  v.setUint8(7, 3);
+  const u64 = (at, n) => v.setBigUint64(at, BigInt(n), true);
+  u64(8, rootOffset);
+  u64(16, root.length);
+  u64(24, dataOffset); // no metadata
+  u64(32, 0);
+  u64(40, leafOffset);
+  u64(48, leaf.length);
+  u64(56, dataOffset);
+  u64(64, dataLength);
+  u64(72, tiles.length);
+  u64(80, tiles.length);
+  u64(88, tiles.length);
+  v.setUint8(96, 1); // clustered
+  v.setUint8(97, 1); // internal compression: none
+  v.setUint8(98, 1); // tile compression: none
+  v.setUint8(99, 1); // mvt
+  v.setUint8(100, minZoom);
+  v.setUint8(101, maxZoom);
+  archive.set(root, rootOffset);
+  archive.set(leaf, leafOffset);
+  let at = dataOffset;
+  for (const t of tiles) {
+    archive.set(t.bytes, at);
+    at += t.bytes.length;
+  }
+  return archive;
+}
+
+/** A `fetch` for a bucket holding `objects` (URL → { bytes, etag }), which
+ *  the test can rewrite or delete between reads. It answers Range GETs and
+ *  `list-type=2` listings the way S3 does, and refuses `cache: "reload"`
+ *  the way workerd does. Every request is recorded. */
+export function bucketFetch(objects) {
+  const requests = [];
+  const fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    const range = new Headers(init.headers ?? input.headers).get("range");
+    requests.push({ url, range });
+    if (init.cache === "reload") throw new TypeError("Unsupported cache mode: reload");
+    const { origin, searchParams } = new URL(url);
+    if (searchParams.get("list-type") === "2") {
+      const prefix = `${origin}/${searchParams.get("prefix")}`;
+      const names = new Set(
+        [...objects.keys()].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length).split("/")[0]),
+      );
+      const xml = [...names].map((n) => `<CommonPrefixes><Prefix>tiles/${n}/</Prefix></CommonPrefixes>`);
+      return new Response(`<ListBucketResult>${xml.join("")}</ListBucketResult>`);
+    }
+    const object = objects.get(url);
+    if (!object) return new Response("NoSuchKey", { status: 404 });
+    const [, from, to] = range.match(/^bytes=(\d+)-(\d+)$/);
+    const body = object.bytes.slice(Number(from), Number(to) + 1);
+    return new Response(body, {
+      status: 206,
+      headers: { etag: object.etag, "content-length": String(body.length) },
+    });
+  };
+  return { fetch, requests };
+}

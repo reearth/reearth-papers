@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { serveCachedTile, TILE_CACHE_CONTROL, tileCacheKey } from "../src/overture_cache.ts";
+import { fakeCache, fakeCtx } from "./fakes.mjs";
+
+const address = { theme: "buildings", release: "2026-11-18.0", z: 14, x: 11796, y: 6808 };
+
+function tile(bytes = new Uint8Array([1, 2, 3])) {
+  return new Response(bytes, {
+    headers: {
+      "content-type": "application/vnd.mapbox-vector-tile",
+      "cache-control": TILE_CACHE_CONTROL,
+      "x-overture-release": address.release,
+      "server-timing": "tile;dur=900",
+    },
+  });
+}
+
+async function serve(cache, ctx, produce, a = address) {
+  const response = await serveCachedTile(cache, ctx, tileCacheKey(a), produce);
+  const body = new Uint8Array(await response.arrayBuffer());
+  await ctx.settle();
+  return { response, body };
+}
+
+test("a second request for a tile is answered from the edge, unchanged", async () => {
+  const cache = fakeCache();
+  const ctx = fakeCtx();
+  let produced = 0;
+  const produce = async () => (produced++, tile());
+
+  const first = await serve(cache, ctx, produce);
+  const second = await serve(cache, ctx, produce);
+
+  assert.equal(produced, 1);
+  assert.equal(first.response.headers.get("x-papers-cache"), "miss");
+  assert.equal(second.response.headers.get("x-papers-cache"), "hit");
+  assert.deepEqual(second.body, new Uint8Array([1, 2, 3]));
+  assert.equal(second.response.headers.get("content-type"), "application/vnd.mapbox-vector-tile");
+  assert.equal(second.response.headers.get("x-overture-release"), address.release);
+  // Clients get the route's TTL, not the edge's, and no timing from the
+  // request that produced the entry.
+  assert.equal(second.response.headers.get("cache-control"), TILE_CACHE_CONTROL);
+  assert.equal(second.response.headers.get("server-timing"), null);
+});
+
+test("a hit carries the route's headers, not the ones the edge adds to a match", async () => {
+  const cache = fakeCache();
+  const ctx = fakeCtx();
+  await serve(cache, ctx, async () => tile());
+  // What the edge answers a match with on top of the stored entry.
+  const entry = [...cache.entries.values()][0];
+  entry.headers.set("age", "90000");
+  entry.headers.set("date", "Mon, 01 Jan 2024 00:00:00 GMT");
+  entry.headers.set("cf-cache-status", "HIT");
+  entry.headers.set("x-attribution", "Overture");
+
+  const hit = await serve(cache, ctx, async () => assert.fail("not produced"));
+  for (const name of ["age", "date", "cf-cache-status", "server-timing"]) {
+    assert.equal(hit.response.headers.get(name), null, `${name} is not passed on`);
+  }
+  assert.deepEqual(
+    [...hit.response.headers].sort(),
+    [
+      ["cache-control", TILE_CACHE_CONTROL],
+      ["content-type", "application/vnd.mapbox-vector-tile"],
+      ["x-attribution", "Overture"],
+      ["x-overture-release", address.release],
+      ["x-papers-cache", "hit"],
+    ],
+  );
+});
+
+test("the key is the tile address alone", () => {
+  const key = new URL(tileCacheKey(address).url);
+  assert.equal(key.search, "");
+  assert.equal(tileCacheKey({ ...address }).url, key.href);
+  for (const field of ["theme", "release", "z", "x", "y"]) {
+    const other = { ...address, [field]: field === "theme" || field === "release" ? "other" : 1 };
+    assert.notEqual(tileCacheKey(other).url, key.href, `${field} is part of the key`);
+  }
+});
+
+test("a new release does not see the old release's tiles", async () => {
+  const cache = fakeCache();
+  const ctx = fakeCtx();
+  await serve(cache, ctx, async () => tile());
+  let produced = 0;
+  const next = await serve(cache, ctx, async () => (produced++, tile()), { ...address, release: "2026-12-16.0" });
+  assert.equal(produced, 1);
+  assert.equal(next.response.headers.get("x-papers-cache"), "miss");
+});
+
+for (const [name, produce] of [
+  ["a 500", async () => new Response("upstream failed", { status: 500 })],
+  ["a 404 for a zoom the archive lacks", async () => new Response("zoom out of range", { status: 404 })],
+  ["a 204 for an absent tile", async () => new Response(null, { status: 204 })],
+  ["an empty 200", async () => tile(new Uint8Array(0))],
+]) {
+  test(`${name} is answered but not stored`, async () => {
+    const cache = fakeCache();
+    const ctx = fakeCtx();
+    const first = await serve(cache, ctx, produce);
+    assert.equal(first.response.headers.get("x-papers-cache"), "miss");
+    assert.equal(cache.entries.size, 0);
+
+    let produced = 0;
+    const second = await serve(cache, ctx, async () => (produced++, tile()));
+    assert.equal(produced, 1);
+    assert.equal(second.response.headers.get("x-papers-cache"), "miss");
+  });
+}
+
+test("a failed read is thrown and nothing is stored", async () => {
+  const cache = fakeCache();
+  const ctx = fakeCtx();
+  await assert.rejects(
+    serveCachedTile(cache, ctx, tileCacheKey(address), async () => {
+      throw new Error("Bad response code: 503");
+    }),
+    /503/,
+  );
+  await ctx.settle();
+  assert.equal(cache.entries.size, 0);
+});
