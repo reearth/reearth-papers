@@ -7,14 +7,15 @@ import { fakeCache, fakeCtx } from "./fakes.mjs";
 const address = { theme: "buildings", release: "2026-11-18.0", z: 14, x: 11796, y: 6808 };
 
 function tile(bytes = new Uint8Array([1, 2, 3])) {
-  return new Response(bytes, {
-    headers: {
+  return {
+    bytes,
+    headers: new Headers({
       "content-type": "application/vnd.mapbox-vector-tile",
       "cache-control": TILE_CACHE_CONTROL,
       "x-overture-release": address.release,
       "server-timing": "tile;dur=900",
-    },
-  });
+    }),
+  };
 }
 
 async function serve(cache, ctx, produce, a = address) {
@@ -41,6 +42,30 @@ test("a second request for a tile is answered from the edge, unchanged", async (
   assert.equal(second.response.headers.get("x-overture-release"), address.release);
   assert.equal(second.response.headers.get("cache-control"), TILE_CACHE_CONTROL, "the route's TTL, not the edge's");
   assert.equal(second.response.headers.get("server-timing"), null, "no timing from the request that stored it");
+});
+
+test("a miss answers and stores the producer's bytes, made into one Response", async () => {
+  const cache = fakeCache();
+  const ctx = fakeCtx();
+  const produced = tile(Uint8Array.from({ length: 1 << 20 }, (_, i) => i % 251));
+  const made = [];
+  const RealResponse = globalThis.Response;
+  globalThis.Response = class extends RealResponse {
+    constructor(body, init) {
+      super(body, init);
+      if (body?.byteLength === produced.bytes.byteLength) made.push(body);
+    }
+  };
+  let first;
+  try {
+    first = await serve(cache, ctx, async () => produced);
+  } finally {
+    globalThis.Response = RealResponse;
+  }
+  assert.equal(made.length, 1, "one Response holds the tile; the stored entry is a clone of it");
+  assert.equal(made[0], produced.bytes, "built from the producer's bytes, not a copy of them");
+  assert.deepEqual(first.body, produced.bytes);
+  assert.deepEqual(new Uint8Array([...cache.entries.values()][0].bytes), produced.bytes);
 });
 
 test("a hit carries the route's headers, not the ones the edge adds to a match", async () => {
