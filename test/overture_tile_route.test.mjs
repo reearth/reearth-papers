@@ -116,6 +116,25 @@ test("after replacing a gone release, the next isolate does not list the bucket 
   assert.equal(lists(bucket), listed, "no listing");
 });
 
+test("requests that find a release gone at once list the bucket once, and all read the new one", async (t) => {
+  const objects = new Map([[archiveUrl(OLD), release(1)]]);
+  const bucket = bucketFetch(objects);
+  const colo = await edge(bucket);
+  t.after(() => colo.close());
+  const isolate = await colo.isolate();
+  await read(isolate, ABSENT); // OLD's header and directories are now in the isolate
+
+  objects.delete(archiveUrl(OLD));
+  objects.set(archiveUrl(NEW), release(2));
+  bucket.requests.length = 0;
+  const answers = await Promise.all([T1, T2, T1, T2, T1].map((tile) => read(isolate, tile)));
+  assert.deepEqual(
+    answers.map((a) => [a.status, a.release, a.body]),
+    [T1, T2, T1, T2, T1].map((tile) => [200, NEW, [2, tile === T1 ? 1 : 2]]),
+  );
+  assert.equal(lists(bucket), 1);
+});
+
 test("a listed name that is not a release reaches no archive URL or cache key", async (t) => {
   const junk = `${BUCKET}/tiles/latest/buildings.pmtiles`;
   const bucket = bucketFetch(new Map([[archiveUrl(OLD), release(1)], [junk, release(9)]]));
