@@ -60,6 +60,30 @@ function rangeCacheKey(archiveUrl: string, offset: number, length: number, etag?
  *  has rolled out of the bucket. */
 export class ArchiveGone extends Error {}
 
+/** What replaces a release the bucket no longer has, asked of `list` once
+ *  per isolate: requests that find the same release gone, together or
+ *  after the answer came, share one listing. `list` answers the newer
+ *  release, or null if there is none, and a null is not kept. */
+export class GoneReleaseCheck {
+  readonly #list: (gone: string) => Promise<string | null>;
+  #last: { gone: string; fresh: Promise<string | null> } | null = null;
+
+  constructor(list: (gone: string) => Promise<string | null>) {
+    this.#list = list;
+  }
+
+  replacement(gone: string): Promise<string | null> {
+    if (this.#last?.gone === gone) return this.#last.fresh;
+    const last = { gone, fresh: this.#list(gone) };
+    this.#last = last;
+    const forgetIfNone = (fresh: string | null) => {
+      if (fresh === null && this.#last === last) this.#last = null;
+    };
+    last.fresh.then(forgetIfNone, () => forgetIfNone(null));
+    return last.fresh;
+  }
+}
+
 /** The headers of a tile answer that describe its bytes. A match also
  *  carries the edge's own (`age`, `date`, `cf-cache-status`) and the
  *  entry's TTL, and an `age` past the client's max-age would make the
