@@ -36,7 +36,7 @@ jobs:
 
       - uses: actions/setup-node@v7.0.0
         with:
-          node-version: 22
+          node-version: 26.14.0
           cache: npm
           cache-dependency-path: mirror/protomaps/package-lock.json
 
@@ -72,7 +72,7 @@ jobs:
 
       - uses: actions/setup-node@v7.0.0
         with:
-          node-version: 22
+          node-version: 26.14.0
           cache: npm
           cache-dependency-path: package-lock.json
 
@@ -201,7 +201,7 @@ jobs:
 
       - uses: actions/setup-node@v7.0.0
         with:
-          node-version: 22
+          node-version: 26.14.0
 
       - name: Smoke-test production
         run: node scripts/smoke.mjs
