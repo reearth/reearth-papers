@@ -391,8 +391,6 @@ export async function handleOvertureTile(
     }
   });
 
-  // `release` is the release lookup; the rest is the produce step's, and
-  // absent on a hit.
   const produced = response.headers.get("server-timing");
   response.headers.set(
     "server-timing",

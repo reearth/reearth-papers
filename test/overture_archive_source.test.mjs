@@ -68,8 +68,7 @@ test("an archive rewritten under a cached header is read again, not answered 500
     etag: '"v2"',
   });
   assert.deepEqual(await readTile(cache), [7, 8, 9]);
-  // And the next isolate finds the new header, not the old one.
-  assert.deepEqual(await readTile(cache), [7, 8, 9]);
+  assert.deepEqual(await readTile(cache), [7, 8, 9], "the next isolate finds the new header, not the old one");
 });
 
 test("a new header is never combined with an old archive's directories", async () => {

@@ -48,8 +48,6 @@ export function tileCacheKey(a: TileAddress): Request {
   return new Request(`${CACHE_ORIGIN}/tile/${a.release}/${a.theme}/${a.z}/${a.x}/${a.y}.mvt`);
 }
 
-/** Where the newest release is kept, so a cold isolate need not list the
- *  bucket before it can look a tile up. */
 export const RELEASE_CACHE_KEY = `${CACHE_ORIGIN}/release`;
 
 function rangeCacheKey(archiveUrl: string, offset: number, length: number, etag?: string): Request {
@@ -68,7 +66,6 @@ export class ArchiveGone extends Error {}
  *  tile stale on arrival. */
 const TILE_HEADERS = ["content-type", "x-overture-release", "x-attribution"];
 
-/** `from`'s tile headers, with the client TTL. */
 export function tileHeaders(from: Headers): Headers {
   const headers = new Headers({ "cache-control": TILE_CACHE_CONTROL });
   for (const name of TILE_HEADERS) {
@@ -219,7 +216,6 @@ export class ArchiveSource implements Source {
     }
   }
 
-  /** Time spent reading tile bytes for the request that owns `signal`. */
   tileReadMs(signal: AbortSignal): number {
     return this.#tileReadMs.get(signal) ?? 0;
   }
