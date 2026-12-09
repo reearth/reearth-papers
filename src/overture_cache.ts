@@ -122,21 +122,38 @@ export type Produced = TileBytes | Response;
 
 type Ctx = Pick<ExecutionContext, "waitUntil">;
 
-function keep(cache: Cache, ctx: Ctx, key: Request, response: Response): void {
-  // A clone shares the bytes; a second Response from them would copy them.
-  const stored = response.clone();
-  stored.headers.set("cache-control", `public, max-age=${EDGE_TTL_S}`);
-  stored.headers.delete("server-timing");
-  stored.headers.delete("x-cache");
-  ctx.waitUntil(cache.put(key, stored));
+/** `tile` as the miss it went out as, kept under `key` if it has bytes.
+ *
+ *  The answer streams the bytes, and the entry is made from them only once
+ *  the client has read them all. A Response made from a buffer is a copy
+ *  of it, and so is what a clone buffers while the edge write lags the
+ *  client, so either way of storing it alongside held the tile once more
+ *  at the peak. A client that goes away before the end stores nothing. */
+function sendAndKeep(cache: Cache, ctx: Ctx, key: Request, tile: TileBytes): Response {
+  const headers = new Headers(tile.headers);
+  headers.set("x-cache", "miss");
+  if (tile.bytes.byteLength === 0) return new Response(tile.bytes, { headers });
+  const { readable, writable } = new FixedLengthStream(tile.bytes.byteLength);
+  ctx.waitUntil(keepOnceSent(cache, key, tile, writable.getWriter()));
+  return new Response(readable, { headers });
 }
 
-/** `tile` as the miss it went out as, kept under `key` if it has bytes. */
-function sendAndKeep(cache: Cache, ctx: Ctx, key: Request, tile: TileBytes): Response {
-  const response = new Response(tile.bytes, { headers: tile.headers });
-  response.headers.set("x-cache", "miss");
-  if (tile.bytes.byteLength > 0) keep(cache, ctx, key, response);
-  return response;
+async function keepOnceSent(
+  cache: Cache,
+  key: Request,
+  tile: TileBytes,
+  writer: WritableStreamDefaultWriter<Uint8Array>,
+): Promise<void> {
+  try {
+    await writer.write(tile.bytes);
+    await writer.close();
+  } catch {
+    return;
+  }
+  const headers = new Headers(tile.headers);
+  headers.set("cache-control", `public, max-age=${EDGE_TTL_S}`);
+  headers.delete("server-timing");
+  await cache.put(key, new Response(tile.bytes, { headers }));
 }
 
 function passOn(answer: Response): Response {
