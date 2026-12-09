@@ -83,8 +83,8 @@ export function tileHeaders(from: Headers): Headers {
  *
  *  Only a 200 with bytes is stored. Errors (thrown or answered), the 204
  *  for a tile the archive doesn't have and the 404 for a zoom it doesn't
- *  carry all go out as they are and are produced again next time. `x-papers-cache`
- *  says which way the answer came. */
+ *  carry all go out as they are and are produced again next time.
+ *  `x-papers-cache` says which way the answer came. */
 export async function serveCachedTile(
   cache: Cache,
   ctx: Pick<ExecutionContext, "waitUntil">,
