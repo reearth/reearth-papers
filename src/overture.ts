@@ -32,6 +32,7 @@ import { FetchSource, PMTiles } from "pmtiles";
 import {
   ArchiveGone,
   ArchiveSource,
+  type Produced,
   RELEASE_CACHE_KEY,
   serveCachedTile,
   TILE_CACHE_CONTROL,
@@ -324,7 +325,7 @@ async function readTile(
   theme: string,
   release: string,
   match: { z: number; x: number; y: number },
-): Promise<Response> {
+): Promise<Produced> {
   const archive = getArchive(release, theme);
   const t1 = Date.now();
   const header = await archive.pmtiles.getHeader();
@@ -350,8 +351,9 @@ async function readTile(
   // The archives are gzip-compressed, but `getZxy` returns
   // already-decompressed bytes (it consults the header's tileCompression
   // internally). Send raw with no Content-Encoding — see pmtiles.ts.
-  return new Response(tile.data, {
-    headers: {
+  return {
+    bytes: new Uint8Array(tile.data),
+    headers: new Headers({
       "content-type": "application/vnd.mapbox-vector-tile",
       "cache-control": TILE_CACHE_CONTROL,
       // Which release actually served this tile. Nothing pins it, so
@@ -360,8 +362,8 @@ async function readTile(
       "x-overture-release": release,
       "x-attribution": headerSafeHtml(OVERTURE_ATTRIBUTION),
       "server-timing": timing,
-    },
-  });
+    }),
+  };
 }
 
 export async function handleOvertureTile(

@@ -568,6 +568,16 @@ directory (`header`), the leaf directories (`dir`) and the tile's bytes
 (`tile`). `node scripts/overture-cache-check.mjs --base=...` checks a
 running worker.
 
+A tile is held once on a miss: the bytes the archive read returned go
+into one `Response`, and the entry stored at the edge is a `clone()` of
+it. Each `Response` made from a buffer is a copy of it and a clone is
+not, so a second `Response` from the same bytes, or reading them back
+out of one, costs the tile again. `node scripts/overture-tile-memory.mjs`
+measures the route on a 40 MB tile: workerd holds 120 MiB above its
+baseline while the answer and the stored entry are both alive, against
+239 MiB when each was its own copy. Reading the tile from the bucket
+costs the same either way and is most of the 120.
+
 `OVERTURE_RELEASE` is still in the file, but only as the release its
 layer metadata was read from (and the fallback if the bucket can't be
 listed). That metadata does drift — `building`'s minzoom went 6 → 4 in
