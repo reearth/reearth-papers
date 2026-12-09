@@ -25,6 +25,23 @@ export function fakeCache() {
   };
 }
 
+/** workerd's `FixedLengthStream`: what is written comes out unchanged, and
+ *  it errors unless exactly `length` bytes went through. */
+export class FixedLengthStream extends TransformStream {
+  constructor(length) {
+    let written = 0;
+    super({
+      transform(chunk, controller) {
+        written += chunk.byteLength;
+        controller.enqueue(chunk);
+      },
+      flush(controller) {
+        if (written !== length) controller.error(new TypeError(`wrote ${written} of ${length} bytes`));
+      },
+    });
+  }
+}
+
 export function fakeCtx() {
   const pending = [];
   return {

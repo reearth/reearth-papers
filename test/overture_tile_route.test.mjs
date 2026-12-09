@@ -39,6 +39,7 @@ async function read(isolate, tile, headers) {
     cache: res.headers.get("x-cache"),
     release: res.headers.get("x-overture-release"),
     timing: res.headers.get("server-timing"),
+    length: res.headers.get("content-length"),
     body: [...new Uint8Array(await res.arrayBuffer())],
   };
 }
@@ -57,6 +58,7 @@ test("a tile is read from the bucket once per colo, then answered from the edge"
   const second = await read(await colo.isolate(), T1);
   assert.deepEqual([second.status, second.cache, second.release, second.body], [200, "edge-hit", OLD, [1, 1]]);
   assert.deepEqual(bucket.requests, [], "nothing read from the bucket");
+  assert.deepEqual([first.length, second.length], ["2", "2"], "both carry the tile's length");
 });
 
 test("a new release is a new tile key", async (t) => {
