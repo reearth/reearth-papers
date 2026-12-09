@@ -51,8 +51,6 @@ export function tileCacheKey(a: TileAddress): Request {
   return new Request(`${CACHE_ORIGIN}/tile/${a.release}/${tileset}/${a.z}/${a.x}/${a.y}.mvt`);
 }
 
-/** Where the newest release is kept, so a cold isolate need not list the
- *  bucket before it can look a tile up. */
 export const RELEASE_CACHE_KEY = `${CACHE_ORIGIN}/release`;
 
 function rangeCacheKey(archiveUrl: string, offset: number, length: number, etag?: string): Request {
@@ -71,7 +69,6 @@ export class ArchiveGone extends Error {}
  *  tile stale on arrival. */
 const TILE_HEADERS = ["content-type", "x-overture-release", "x-attribution"];
 
-/** `from`'s tile headers, with the client TTL. */
 export function tileHeaders(from: Headers): Headers {
   const headers = new Headers({ "cache-control": TILE_CACHE_CONTROL });
   for (const name of TILE_HEADERS) {
@@ -123,8 +120,8 @@ function passOn(answer: Response): Response {
  *
  *  Only a tile with bytes is stored. Errors (thrown or answered), the 204
  *  for a tile the archive doesn't have and the 404 for a zoom it doesn't
- *  carry all go out as they are and are produced again next time. `x-papers-cache`
- *  says which way the answer came. */
+ *  carry all go out as they are and are produced again next time.
+ *  `x-papers-cache` says which way the answer came. */
 export async function serveCachedTile(
   cache: Cache,
   ctx: Ctx,
@@ -256,7 +253,11 @@ export class ArchiveSource implements Source {
         // Before rethrowing: the library retries on this error by reading
         // the header again, and that read must not find the stale one.
         await Promise.all(
-          [...this.#unversionedKeys].map((url) => this.#cache.delete(url).catch(() => false)),
+          [...this.#unversionedKeys].map((url) =>
+            this.#cache
+              .delete(url)
+              .catch((e) => console.warn(`overture: range cache delete failed (${String(e)})`)),
+          ),
         );
       } else if (e instanceof Error && /^Bad response code: 40[34]$/.test(e.message)) {
         // FetchSource's only report of the status.
@@ -266,7 +267,6 @@ export class ArchiveSource implements Source {
     }
   }
 
-  /** Time spent reading tile bytes for the request that owns `signal`. */
   tileReadMs(signal: AbortSignal): number {
     return this.#tileReadMs.get(signal) ?? 0;
   }

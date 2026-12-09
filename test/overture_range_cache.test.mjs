@@ -61,9 +61,8 @@ test("tile reads are passed through, timed, and not stored", async () => {
 
   assert.equal(upstream.reads.length, 2);
   assert.equal(cache.entries.size, 0);
-  // Both reads' time, filed under the request that made them and no other.
-  assert.ok(source.tileReadMs(signal) >= 55, `tileReadMs ${source.tileReadMs(signal)}`);
-  assert.equal(source.tileReadMs(new AbortController().signal), 0);
+  assert.ok(source.tileReadMs(signal) >= 55, `both reads' time, filed under their signal: ${source.tileReadMs(signal)}`);
+  assert.equal(source.tileReadMs(new AbortController().signal), 0, "no time filed under another signal");
 });
 
 test("a short read is used but not stored", async () => {

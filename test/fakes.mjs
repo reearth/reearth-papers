@@ -1,5 +1,7 @@
 // Stand-ins for the Workers runtime pieces the cache code is handed.
 
+import { Compression, TileType } from "pmtiles";
+
 /** The Cache API as far as the code uses it: entries by URL, a copy out on
  *  every match. */
 export function fakeCache() {
@@ -23,7 +25,6 @@ export function fakeCache() {
   };
 }
 
-/** An ExecutionContext whose waitUntil work can be awaited. */
 export function fakeCtx() {
   const pending = [];
   return {
@@ -97,9 +98,9 @@ export function pmtilesArchive(tiles, { minZoom = 0, maxZoom = 14 } = {}) {
   u64(80, tiles.length);
   u64(88, tiles.length);
   v.setUint8(96, 1); // clustered
-  v.setUint8(97, 1); // internal compression: none
-  v.setUint8(98, 1); // tile compression: none
-  v.setUint8(99, 1); // mvt
+  v.setUint8(97, Compression.None);
+  v.setUint8(98, Compression.None);
+  v.setUint8(99, TileType.Mvt);
   v.setUint8(100, minZoom);
   v.setUint8(101, maxZoom);
   archive.set(root, rootOffset);

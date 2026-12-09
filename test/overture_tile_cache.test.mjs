@@ -40,10 +40,8 @@ test("a second request for a tile is answered from the edge, unchanged", async (
   assert.deepEqual(second.body, new Uint8Array([1, 2, 3]));
   assert.equal(second.response.headers.get("content-type"), "application/vnd.mapbox-vector-tile");
   assert.equal(second.response.headers.get("x-overture-release"), address.release);
-  // Clients get the route's TTL, not the edge's, and no timing from the
-  // request that produced the entry.
-  assert.equal(second.response.headers.get("cache-control"), TILE_CACHE_CONTROL);
-  assert.equal(second.response.headers.get("server-timing"), null);
+  assert.equal(second.response.headers.get("cache-control"), TILE_CACHE_CONTROL, "the route's TTL, not the edge's");
+  assert.equal(second.response.headers.get("server-timing"), null, "no timing from the request that stored it");
 });
 
 test("a hit carries the route's headers, not the ones the edge adds to a match", async () => {

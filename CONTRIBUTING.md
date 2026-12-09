@@ -552,22 +552,21 @@ client on 2026-11-30 took 0.6 to 19.6 s per request in production
 
 No key carries anything from the request: no query string, header or
 cookie. A new release is a new namespace, so nothing is ever purged and
-the old one's entries just age out. Ranges of two versions of one
-archive are never combined: if Overture rewrites an archive in place, the
-first read that reaches the bucket with the old ETag drops the cached
-header and reads again, though tile answers already stored stay as they
-were. A 404 or 403 on any
-read of an archive, from a release that left the bucket, makes the route
-list the bucket once, serve the tile from the newer release and put that
-release at the edge. To start the whole cache afresh, bump the `v1` in
-`CACHE_ORIGIN` in `src/overture_cache.ts` and deploy; the old entries are
-no longer looked up and age out. The cache is per colo, so the first
-request for a tile in each colo still reads the bucket. `x-papers-cache`
-says `hit` or `miss`, and `server-timing` splits a miss into the
-release lookup (`release`), the header and root directory (`header`),
-the leaf directories (`dir`) and the tile's bytes (`tile`).
-`node scripts/overture-cache-check.mjs --base=...` checks a running
-worker.
+the old one's entries age out. Ranges of two versions of one archive are
+never combined: if Overture rewrites an archive in place, the first read
+that reaches the bucket with the old ETag drops the cached header and
+reads again, though tile answers already stored stay as they were. A 404
+or 403 on any read of an archive, from a release that left the bucket,
+makes the route list the bucket once, serve the tile from the newer
+release and put that release at the edge. To start the whole cache
+afresh, bump the `v1` in `CACHE_ORIGIN` in `src/overture_cache.ts` and
+deploy; the old entries are no longer looked up and age out. The cache
+is per colo, so the first request for a tile in each colo still reads
+the bucket. `x-papers-cache` says `hit` or `miss`, and `server-timing`
+splits a miss into the release lookup (`release`), the header and root
+directory (`header`), the leaf directories (`dir`) and the tile's bytes
+(`tile`). `node scripts/overture-cache-check.mjs --base=...` checks a
+running worker.
 
 **`/overture_places_slim` is cut from the places tile, not read on its
 own.** A city-centre places tile is 3 to 39 MB, and about 70% of that is
