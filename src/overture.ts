@@ -250,9 +250,7 @@ let resolved: { release: string; at: number } | null = null;
 /** Newest release still in the bucket, or null if it can't be listed.
  *
  *  Names are `YYYY-MM-DD.N`; compare the date and the number separately
- *  rather than betting that N never reaches double digits. Anything else
- *  in the listing is skipped: the name goes into archive URLs and cache
- *  keys. */
+ *  rather than betting that N never reaches double digits. */
 async function newestRelease(): Promise<string | null> {
   const res = await fetch(`${S3_BUCKET}/?list-type=2&delimiter=/&prefix=tiles%2F`);
   if (!res.ok) return null;

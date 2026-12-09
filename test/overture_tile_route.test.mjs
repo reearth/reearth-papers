@@ -92,10 +92,13 @@ test("a release that left the bucket is replaced even when its header is at the 
 
   objects.delete(archiveUrl(OLD));
   objects.set(archiveUrl(NEW), release(2));
-  // A new isolate within the hour still resolves OLD from the edge, and
-  // only the tile's own bytes are left to read from the bucket.
+  bucket.requests.length = 0;
+  // A new isolate within the hour still resolves OLD from the edge.
   const next = await read(await colo.isolate(), T2);
   assert.deepEqual([next.status, next.release, next.body], [200, NEW, [2, 2]]);
+  const oldReads = bucket.requests.filter((r) => r.url === archiveUrl(OLD)).map((r) => r.range);
+  assert.equal(oldReads.length, 1, "of OLD, only the tile's own bytes are read from the bucket");
+  assert.notEqual(oldReads[0], "bytes=0-16383", "OLD's header comes from the edge");
 });
 
 test("after replacing a gone release, the next isolate does not list the bucket again", async (t) => {
@@ -111,6 +114,16 @@ test("after replacing a gone release, the next isolate does not list the bucket 
   const second = await read(await colo.isolate(), T2);
   assert.deepEqual([second.status, second.release], [200, NEW]);
   assert.equal(lists(bucket), listed, "no listing");
+});
+
+test("a listed name that is not a release reaches no archive URL or cache key", async (t) => {
+  const junk = `${BUCKET}/tiles/latest/buildings.pmtiles`;
+  const bucket = bucketFetch(new Map([[archiveUrl(OLD), release(1)], [junk, release(9)]]));
+  const colo = await edge(bucket);
+  t.after(() => colo.close());
+  const tile = await read(await colo.isolate(), T1);
+  assert.deepEqual([tile.status, tile.release, tile.body], [200, OLD, [1, 1]]);
+  assert.deepEqual(bucket.requests.filter((r) => r.url === junk), [], "the other name is never read");
 });
 
 test("server-timing's header span does not include the tile cache lookup", async (t) => {
