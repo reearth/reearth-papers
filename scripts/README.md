@@ -42,6 +42,42 @@ tiles slightly wrong — so run it when Overture publishes, or when a
 node scripts/overture-release.mjs [--bump] [--json]
 ```
 
+## overture-cache-check.mjs
+
+Checks the edge cache in front of the `/overture_*` routes against a
+running worker, local or deployed. A random central-Tokyo buildings tile
+is asked for twice, the second time with a cache-buster query, a cookie
+and forwarding headers: it must come back `x-cache: edge-hit` with the
+same bytes, since none of those may reach the cache key. A 404 (zoom the
+archive lacks), a 204 (tile it lacks) and a 500 (tile that cannot exist)
+are each asked for twice and must never come from the cache. Exits
+non-zero on any failure.
+
+```
+node scripts/overture-cache-check.mjs [--base=http://127.0.0.1:8787]
+```
+
+Against the deployed worker both asks have to reach the same colo, which
+they do from one machine; the Cache API is per colo.
+
+## overture-tile-memory.mjs
+
+Measures how much memory workerd holds while an `/overture_*` route
+answers a large tile on a miss. It runs `src/overture.ts` in workerd
+through Miniflare against a bucket answered from the script, holding one
+synthetic vector tile of `--mb` MB (40 by default, the same every run).
+The edge store of the tile is held back so that workerd's RSS is read
+while the answer and the stored entry are both alive; the highest RSS
+sampled during the request is printed too. Reads nothing from the
+network.
+
+```
+node scripts/overture-tile-memory.mjs [--root=.] [--mb=40] [--path=/buildings/14/14552/6451]
+```
+
+`--root` measures another checkout, such as an older commit's, which
+needs its own `node_modules`; `--path` picks the theme or tileset id.
+
 ## thumbnails.mjs
 
 Generates a thumbnail PNG for every raster tileset listed in the

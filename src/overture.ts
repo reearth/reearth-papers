@@ -12,10 +12,14 @@
 // only ever talks to us (same origin), so S3 needs no CORS — only HTTP
 // Range, which it has.
 //
-// Cost note: we store nothing. Each cold tile is one or more Range GETs
-// to S3 us-west-2; the pmtiles library caches the archive's header +
-// directory per isolate, and the edge cache (cache-control below)
-// absorbs repeat hits. There's no R2 storage or egress on our side.
+// Caching: the bucket is far from most users, so every read of it is
+// slow (CONTRIBUTING.md section 9 has the numbers). Tile answers, the
+// archives' header and directory ranges, and the resolved release are
+// kept in the edge cache, which this worker writes itself
+// (src/overture_cache.ts): a Worker's own response is not cached at the
+// edge by its cache-control alone. The edge is per colo, so the first
+// request for a tile in each colo still reads the bucket. Nothing goes
+// to R2.
 //
 // Registry-driven, mirroring naturalearth_vector.ts: the central
 // registry (src/tilesets.ts) maps over OVERTURE_TILESETS. The MVT layer
@@ -25,6 +29,16 @@
 import { attributionOf } from "./credits.js";
 import { FetchSource, PMTiles } from "pmtiles";
 
+import {
+  ArchiveGone,
+  ArchiveSource,
+  GoneReleaseCheck,
+  type Produced,
+  RELEASE_CACHE_KEY,
+  serveCachedTile,
+  TILE_CACHE_CONTROL,
+  tileCacheKey,
+} from "./overture_cache.js";
 import { headerSafeHtml } from "./render_cache.js";
 
 // Overture ships monthly releases and the version is part of the S3
@@ -34,10 +48,12 @@ import { headerSafeHtml } from "./render_cache.js";
 // gone one day, and every tile on these five routes became a 500.
 //
 // So the release is *resolved* instead — `currentRelease` below lists
-// the bucket and takes the newest, cached per isolate. The route path
+// the bucket and takes the newest, cached per isolate and at the edge for
+// an hour each. Every tile and range key carries the release, so a new
+// one starts from an empty namespace and nothing is purged. The route path
 // (/overture_*/{z}/{x}/{y}.mvt) doesn't change when the release does,
-// and tiles go out with a one-hour TTL, so a new release reaches clients
-// within the day on its own.
+// and tiles go out to clients with a one-hour TTL, so a new release
+// reaches them within the day on its own.
 //
 // This constant is what's left of the pin: the release the layer ids and
 // zoom ranges below were read from, and the release we fall back to if
@@ -200,18 +216,25 @@ export const OVERTURE_TILESETS_BY_ID: ReadonlyMap<string, OvertureTileset> = new
 
 // One PMTiles wrapper per release+theme, kept at module scope so the
 // pmtiles library's header/directory cache survives between requests on
-// the same isolate (cuts the cold-tile S3 round-trips to just the tile
-// read).
-const archiveCache = new Map<string, PMTiles>();
+// the same isolate. A new isolate gets those from the edge cache through
+// `ArchiveSource` instead of the bucket.
+interface Archive {
+  pmtiles: PMTiles;
+  source: ArchiveSource;
+}
 
-function getArchive(release: string, theme: string): PMTiles {
+const archiveCache = new Map<string, Archive>();
+
+function getArchive(release: string, theme: string): Archive {
   const key = `${release}/${theme}`;
-  let pm = archiveCache.get(key);
-  if (!pm) {
-    pm = new PMTiles(new FetchSource(archiveUrl(release, theme)));
-    archiveCache.set(key, pm);
+  let archive = archiveCache.get(key);
+  if (!archive) {
+    const url = archiveUrl(release, theme);
+    const source = new ArchiveSource(() => new FetchSource(url), caches.default);
+    archive = { pmtiles: new PMTiles(source), source };
+    archiveCache.set(key, archive);
   }
-  return pm;
+  return archive;
 }
 
 /** How long a resolved release is trusted before the bucket is listed
@@ -220,10 +243,9 @@ function getArchive(release: string, theme: string): PMTiles {
  *  that the listing is nowhere near the per-tile path. */
 const RELEASE_TTL_MS = 60 * 60 * 1000;
 
-/** The newest release this isolate has seen, and when it saw it. A
- *  resolved value, not a promise: a promise another request settles is
- *  not something a workerd request can await. Two requests racing here
- *  both list and both write the same answer, which is fine. */
+/** The newest release this isolate has seen, and when it saw it. Two
+ *  requests racing here both list and both write the same answer, which
+ *  is fine once an hour. */
 let resolved: { release: string; at: number } | null = null;
 
 /** Newest release still in the bucket, or null if it can't be listed.
@@ -234,7 +256,9 @@ async function newestRelease(): Promise<string | null> {
   const res = await fetch(`${S3_BUCKET}/?list-type=2&delimiter=/&prefix=tiles%2F`);
   if (!res.ok) return null;
   const xml = await res.text();
-  const names = [...xml.matchAll(/<Prefix>tiles\/([^<\/]+)\/<\/Prefix>/g)].map((m) => m[1]);
+  const names = [...xml.matchAll(/<Prefix>tiles\/(\d{4}-\d{2}-\d{2}\.\d+)\/<\/Prefix>/g)].map(
+    (m) => m[1],
+  );
   let best: string | null = null;
   for (const name of names) {
     if (best === null || compareReleases(name, best) > 0) best = name;
@@ -254,7 +278,7 @@ function compareReleases(a: string, b: string): number {
  *  the tile over a listing that will probably work next time. */
 async function currentRelease(): Promise<string> {
   if (resolved && Date.now() - resolved.at < RELEASE_TTL_MS) return resolved.release;
-  const newest = await newestRelease();
+  const newest = await sharedNewestRelease();
   if (!newest) return resolved?.release ?? OVERTURE_RELEASE;
   if (resolved && resolved.release !== newest) {
     console.log(`overture: release ${resolved.release} → ${newest}`);
@@ -263,63 +287,143 @@ async function currentRelease(): Promise<string> {
   return newest;
 }
 
-/** The archive to serve `theme` from, and the release it came from.
+/** `newestRelease`, shared through the edge cache for as long as one
+ *  isolate trusts it. A listing is a bucket round trip, which on a cold
+ *  isolate was most of the wait for a tile the edge already held. A new
+ *  release can therefore take two TTLs to reach a colo. */
+async function sharedNewestRelease(): Promise<string | null> {
+  const hit = await caches.default.match(RELEASE_CACHE_KEY);
+  if (hit) return hit.text();
+  const newest = await newestRelease();
+  if (newest) await shareRelease(newest);
+  return newest;
+}
+
+async function shareRelease(release: string): Promise<void> {
+  const headers = { "cache-control": `public, max-age=${RELEASE_TTL_MS / 1000}` };
+  await caches.default
+    .put(RELEASE_CACHE_KEY, new Response(release, { headers }))
+    .catch((e) => console.warn(`overture: release cache write failed (${String(e)})`));
+}
+
+/** A release that has gone from the bucket shows up as a 404 on whichever
+ *  read of its archive first misses every cache: the header, a directory
+ *  or the tile. The listing that named it may be an hour old in this
+ *  isolate and another hour at the edge, so list the bucket itself, and on
+ *  a newer answer tell both before reading from it. Every request that
+ *  finds the release gone meanwhile waits on the same listing. */
+const goneReleases = new GoneReleaseCheck(async (gone) => {
+  const fresh = await newestRelease().catch((e) => {
+    console.warn(`overture: listing the bucket failed (${String(e)})`);
+    return null;
+  });
+  if (!fresh || fresh === gone) return null;
+  resolved = { release: fresh, at: Date.now() };
+  await shareRelease(fresh);
+  return fresh;
+});
+
+/** The answer for one tile from one release's archive. Throws
+ *  `ArchiveGone` if the release is no longer in the bucket.
  *
- *  The header read lives here rather than in the caller because it is
- *  what catches a release that went away underneath us: one that has
- *  rolled out of the bucket answers the directory range request with a
- *  404, which the pmtiles library raises. That can only happen on a
- *  cached answer old enough to have expired upstream but not here, so
- *  re-listing once is the whole recovery. */
-async function resolveArchive(theme: string): Promise<{ archive: PMTiles; release: string }> {
-  const release = await currentRelease();
+ *  A failed read drops the archive's wrapper: the pmtiles library keeps
+ *  the promise of each header and directory read, a rejected one too, so
+ *  an archive that failed a read once would fail every later request on
+ *  this isolate. The next request makes a new wrapper and reads again. */
+async function readTile(
+  theme: string,
+  release: string,
+  match: { z: number; x: number; y: number },
+): Promise<Produced> {
   const archive = getArchive(release, theme);
   try {
-    await archive.getHeader();
-    return { archive, release };
+    return await readFrom(archive, release, match);
   } catch (e) {
-    const fresh = await newestRelease();
-    if (!fresh || fresh === release) throw e;
-    resolved = { release: fresh, at: Date.now() };
-    const alt = getArchive(fresh, theme);
-    await alt.getHeader(); // if this fails too, the failure is real
-    console.warn(`overture: ${release} unreadable (${String(e)}); serving ${fresh}`);
-    return { archive: alt, release: fresh };
+    const key = `${release}/${theme}`;
+    if (archiveCache.get(key) === archive) archiveCache.delete(key);
+    throw e;
   }
 }
 
-export async function handleOvertureTile(
-  theme: string,
+async function readFrom(
+  archive: Archive,
+  release: string,
   match: { z: number; x: number; y: number },
-): Promise<Response> {
-  const { archive, release } = await resolveArchive(theme);
-  const header = await archive.getHeader();
-
+): Promise<Produced> {
+  const t1 = Date.now();
+  const header = await archive.pmtiles.getHeader();
   if (match.z < header.minZoom || match.z > header.maxZoom) {
     return new Response("zoom out of range", { status: 404 });
   }
+  const t2 = Date.now();
 
-  const tile = await archive.getZxy(match.z, match.x, match.y);
+  const signal = new AbortController().signal;
+  const tile = await archive.pmtiles.getZxy(match.z, match.x, match.y, signal);
+  const t3 = Date.now();
+  const tileMs = archive.source.tileReadMs(signal);
+  // `header` is the header and root directory read, `dir` the leaf
+  // directory reads, `tile` the tile's own bytes.
+  const timing = `header;dur=${t2 - t1}, dir;dur=${t3 - t2 - tileMs}, tile;dur=${tileMs}`;
+
   // 204 (not 404) for an absent tile: MapLibre's vector source treats it
   // as a successful empty tile, correct for sparse coverage. Same
-  // rationale as pmtiles.ts / naturalearth_vector.ts.
-  if (!tile) return new Response(null, { status: 204 });
+  // rationale as pmtiles.ts / naturalearth_vector.ts. Not kept: with the
+  // directories at the edge, answering it again costs no bucket read.
+  if (!tile) return new Response(null, { status: 204, headers: { "server-timing": timing } });
 
   // The archives are gzip-compressed, but `getZxy` returns
   // already-decompressed bytes (it consults the header's tileCompression
   // internally). Send raw with no Content-Encoding — see pmtiles.ts.
-  return new Response(tile.data, {
-    headers: {
+  return {
+    bytes: new Uint8Array(tile.data),
+    headers: new Headers({
       "content-type": "application/vnd.mapbox-vector-tile",
-      // The route path doesn't change when the release does, so these
-      // tiles can't be immutable: a moderate TTL with SWR is what lets a
-      // new release reach clients within the day.
-      "cache-control": "public, max-age=3600, stale-while-revalidate=86400",
+      "cache-control": TILE_CACHE_CONTROL,
       // Which release actually served this tile. Nothing pins it, so
       // this is the only way to see from outside what the routes are
       // currently reading.
       "x-overture-release": release,
       "x-attribution": headerSafeHtml(OVERTURE_ATTRIBUTION),
-    },
+      "server-timing": timing,
+    }),
+  };
+}
+
+export async function handleOvertureTile(
+  ctx: ExecutionContext,
+  theme: string,
+  match: { z: number; x: number; y: number },
+): Promise<Response> {
+  // A Worker's clock only moves on I/O, and every step timed here is I/O,
+  // so these spans are real. Tile decompression is CPU and lands in none.
+  const t0 = Date.now();
+  const listed = await currentRelease();
+  const tr = Date.now();
+  // Keyed on the release this isolate resolved. If that release has gone
+  // and the answer comes from a newer one, it is stored under the old key,
+  // which only an isolate still resolving the old release looks up, and
+  // that isolate would fall over to the same answer.
+  const key = tileCacheKey({ theme, release: listed, ...match });
+  const response = await serveCachedTile(caches.default, ctx, key, async () => {
+    try {
+      return await readTile(theme, listed, match);
+    } catch (e) {
+      if (!(e instanceof ArchiveGone)) throw e;
+      // The listing is shared with other requests, so it must outlive this
+      // one if its client goes away.
+      const replacing = goneReleases.replacement(listed);
+      ctx.waitUntil(replacing);
+      const fresh = await replacing;
+      if (!fresh) throw e;
+      console.warn(`overture: ${listed} unreadable (${e.message}); serving ${fresh}`);
+      return readTile(theme, fresh, match); // if this fails too, the failure is real
+    }
   });
+
+  const produced = response.headers.get("server-timing");
+  response.headers.set(
+    "server-timing",
+    `release;dur=${tr - t0}${produced ? `, ${produced}` : ""}, total;dur=${Date.now() - t0}`,
+  );
+  return response;
 }

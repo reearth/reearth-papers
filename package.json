@@ -2,11 +2,13 @@
   "name": "reearth-papers",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "bash scripts/deploy.sh",
     "deploy:dry-run": "wrangler deploy --dry-run --outdir dist",
     "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
     "types": "wrangler types",
     "dev:viewer": "wrangler dev --port 8787 --local-upstream localhost:8787"
   },
@@ -16,9 +18,11 @@
     "@reearth/ezu": "^0.15.0",
     "@reearth/okibi": "^0.9.0",
     "geotiff": "^3.0.5",
-    "pmtiles": "^4.4.1"
+    "pmtiles": "4.4.1"
   },
   "devDependencies": {
+    "esbuild": "^0.27.3",
+    "miniflare": "^4.20260518.0",
     "protomaps-themes-base": "^4.5.0",
     "typescript": "^6.0.3",
     "wrangler": "^4.93.0"
