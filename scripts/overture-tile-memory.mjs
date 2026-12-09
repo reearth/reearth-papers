@@ -8,11 +8,11 @@
 // the same every run). The isolate is warmed with a request that touches
 // no archive, then asked for the large tile with nothing at the edge, so
 // the archive's header and directories and the tile all miss. The edge
-// store of the tile is held until the answer has been read, and workerd's
-// RSS above the warm baseline is read before that, while the answer and
-// the stored entry are both alive; the highest RSS sampled during the
-// request is reported too. RSS keeps some memory the allocator has freed,
-// so it is an upper bound on what is alive.
+// store of the tile is held until the answer has been read, as a slow edge
+// write would, and workerd's RSS above the warm baseline is read while the
+// answer is still unread; the highest RSS sampled until after the store is
+// reported too. RSS keeps some memory the allocator has freed, so it is an
+// upper bound on what is alive.
 //
 // Usage: node scripts/overture-tile-memory.mjs [--root=.] [--mb=40] [--path=/buildings/14/14552/6451]
 //

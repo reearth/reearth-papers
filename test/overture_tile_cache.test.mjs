@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { serveCachedTile, TILE_CACHE_CONTROL, tileCacheKey } from "../src/overture_cache.ts";
-import { fakeCache, fakeCtx } from "./fakes.mjs";
+import { FixedLengthStream, fakeCache, fakeCtx } from "./fakes.mjs";
+
+globalThis.FixedLengthStream = FixedLengthStream;
 
 const address = { theme: "buildings", release: "2026-11-18.0", z: 14, x: 11796, y: 6808 };
 
@@ -57,27 +59,16 @@ test("cache state goes out as x-cache, edge-hit or miss, as on the render routes
   assert.equal([...cache.entries.values()][0].headers.get("x-cache"), null, "the stored entry carries no cache state");
 });
 
-test("a miss answers and stores the producer's bytes, made into one Response", async () => {
+test("a miss is stored from the producer's bytes once the answer has been read", async () => {
   const cache = fakeCache();
   const ctx = fakeCtx();
   const produced = tile(Uint8Array.from({ length: 1 << 20 }, (_, i) => i % 251));
-  const made = [];
-  const RealResponse = globalThis.Response;
-  globalThis.Response = class extends RealResponse {
-    constructor(body, init) {
-      super(body, init);
-      if (body?.byteLength === produced.bytes.byteLength) made.push(body);
-    }
-  };
-  let first;
-  try {
-    first = await serve(cache, ctx, async () => produced);
-  } finally {
-    globalThis.Response = RealResponse;
-  }
-  assert.equal(made.length, 1, "one Response holds the tile; the stored entry is a clone of it");
-  assert.equal(made[0], produced.bytes, "built from the producer's bytes, not a copy of them");
-  assert.deepEqual(first.body, produced.bytes);
+  const response = await serveCachedTile(cache, ctx, tileCacheKey(address), async () => produced);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cache.entries.size, 0, "nothing is stored while the answer is unread");
+
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), produced.bytes);
+  await ctx.settle();
   assert.deepEqual(new Uint8Array([...cache.entries.values()][0].bytes), produced.bytes);
 });
 

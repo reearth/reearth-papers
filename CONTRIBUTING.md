@@ -557,27 +557,40 @@ never combined: if Overture rewrites an archive in place, the first read
 that reaches the bucket with the old ETag drops the cached header and
 reads again, though tile answers already stored stay as they were. A 404
 or 403 on any read of an archive, from a release that left the bucket,
-makes the route list the bucket once, serve the tile from the newer
-release and put that release at the edge. To start the whole cache
-afresh, bump the `v1` in `CACHE_ORIGIN` in `src/overture_cache.ts` and
-deploy; the old entries are no longer looked up and age out. The cache
-is per colo, so the first request for a tile in each colo still reads
-the bucket. `x-cache` says `edge-hit` or `miss`, as on the render
-routes, and `server-timing` splits a miss into the release lookup
-(`release`), the header and root directory (`header`), the leaf
-directories (`dir`) and the tile's bytes (`tile`).
+makes the route list the bucket once per isolate, serve the tile from
+the newer release and put that release at the edge; requests that find
+the release gone meanwhile wait on that one listing. A listing that
+names no newer release, as when a theme's archive is missing from a
+listed release, is trusted for 60 s (`GONE_RELIST_MS`) before the next.
+A failed read of an archive is not kept: the pmtiles library would keep
+the rejected header or directory read, so the route drops that
+archive's wrapper and the next request reads it again. To start the
+whole cache afresh, bump the `v1` in `CACHE_ORIGIN` in
+`src/overture_cache.ts` and deploy; the old entries are no longer
+looked up and age out. The cache is per colo, so the first request for
+a tile in each colo still reads the bucket. `x-cache` says `edge-hit`
+or `miss`, as on the render routes, and `server-timing` splits a miss
+into the release lookup (`release`), the header and root directory
+(`header`), the leaf directories (`dir`) and the tile's bytes (`tile`).
 `node scripts/overture-cache-check.mjs --base=...` checks a running
 worker.
 
-A tile is held once on a miss: the bytes the archive read returned go
-into one `Response`, and the entry stored at the edge is a `clone()` of
-it. Each `Response` made from a buffer is a copy of it and a clone is
-not, so a second `Response` from the same bytes, or reading them back
-out of one, costs the tile again. `node scripts/overture-tile-memory.mjs`
-measures the route on a 40 MB tile: workerd holds 120 MiB above its
-baseline while the answer and the stored entry are both alive, against
-239 MiB when each was its own copy. Reading the tile from the bucket
-costs the same either way and is most of the 120.
+A miss streams the bytes the archive read returned through a
+`FixedLengthStream`, which keeps the `Content-Length`, and the entry
+stored at the edge is made from the same bytes only once the client has
+read them all. Each `Response` made from a buffer is a copy of it, and
+so is what a `clone()` buffers while the edge write lags the client, so
+storing the tile alongside the answer holds it once more at the peak.
+`node scripts/overture-tile-memory.mjs` measures the route on a 38 MiB
+tile with the edge write held until the client has read the answer. On
+one machine, alternating five runs a side, workerd held 119.1 MiB above
+its baseline at the peak (median, 118.7 to 119.3) and 118.9 MiB while
+the answer was unread, against 116.0 MiB (105.0 to 116.0) and 115.9 MiB
+for `origin/main`, which stores nothing. Storing a `clone()` of the
+answer peaked at 157.6 MiB, and a second `Response` made from the bytes
+at 157.3 MiB. The rest of the gap to `origin/main` is not the store: with
+the store taken out the peak was 118.8 to 119.0 MiB. Reading the tile
+from the bucket costs the same on every side and is most of the 116.
 
 **`/overture_places_slim` is cut from the places tile, not read on its
 own.** A city-centre places tile is 3 to 39 MB, and about 70% of that is
@@ -608,13 +621,18 @@ The 40 MiB bound comes from the Worker's 128 MB. The cut holds the full
 tile, its output, and one integer per key and per value of a layer: its
 features are read again on each pass, never kept. On the 45 MB tile that
 `node scripts/mvt-cut-memory.mjs` builds, that is 2.2 MB of tables and
-4 MB of JS heap. A tile goes into one `Response`, cloned to store it
-(above), and the full tile is stored only after the cut. A slim
-request that misses both entries then peaks at the full tile twice (the
-tile and the copy being stored) plus the slim tile: about 90 MB for the
-largest of ten city tiles measured (39.2 MB, its slim tile 29% of that),
-and about 96 MB at the bound. Reading and decompressing the full tile
-comes first and costs the full route the same.
+4 MB of JS heap. The full tile is stored only after the cut, from its
+bytes, which is a copy of them; the slim tile goes out and is stored as
+any tile is (above). A slim request that misses both entries then peaks
+at the full tile twice (the tile and the copy being stored) plus the
+slim tile: about 90 MB for the largest of ten city tiles measured
+(39.2 MB, its slim tile 29% of that), and about 96 MB at the bound.
+Reading and decompressing the full tile comes first and costs the full
+route the same. `node scripts/overture-tile-memory.mjs
+--path=/overture_places_slim/14/14552/6451` puts that at 129.4 MiB above
+workerd's baseline at the peak on a 38 MiB tile (median of three, 129.1
+to 129.8; 129.3 MiB while the answer was unread), against 170.9 MiB
+(132.7 to 171.5) when each answer was stored as a `clone()`.
 
 `OVERTURE_RELEASE` is still in the file, but only as the release its
 layer metadata was read from (and the fallback if the bucket can't be

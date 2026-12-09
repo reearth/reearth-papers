@@ -33,6 +33,7 @@ import {
   ArchiveGone,
   ArchiveSource,
   deriveFromCachedTile,
+  GoneReleaseCheck,
   type Produced,
   RELEASE_CACHE_KEY,
   serveCachedTile,
@@ -304,10 +305,9 @@ function getArchive(release: string, theme: string): Archive {
  *  that the listing is nowhere near the per-tile path. */
 const RELEASE_TTL_MS = 60 * 60 * 1000;
 
-/** The newest release this isolate has seen, and when it saw it. A
- *  resolved value, not a promise: a promise another request settles is
- *  not something a workerd request can await. Two requests racing here
- *  both list and both write the same answer, which is fine. */
+/** The newest release this isolate has seen, and when it saw it. Two
+ *  requests racing here both list and both write the same answer, which
+ *  is fine once an hour. */
 let resolved: { release: string; at: number } | null = null;
 
 /** Newest release still in the bucket, or null if it can't be listed.
@@ -371,24 +371,47 @@ async function shareRelease(release: string): Promise<void> {
 /** A release that has gone from the bucket shows up as a 404 on whichever
  *  read of its archive first misses every cache: the header, a directory
  *  or the tile. The listing that named it may be an hour old in this
- *  isolate and another hour at the edge, so list the bucket itself once,
- *  and on a newer answer tell both before reading from it. */
-async function replaceGoneRelease(gone: string): Promise<string | null> {
-  const fresh = await newestRelease();
+ *  isolate and another hour at the edge, so list the bucket itself, and on
+ *  a newer answer tell both before reading from it. Every request that
+ *  finds the release gone meanwhile waits on the same listing. */
+const goneReleases = new GoneReleaseCheck(async (gone) => {
+  const fresh = await newestRelease().catch((e) => {
+    console.warn(`overture: listing the bucket failed (${String(e)})`);
+    return null;
+  });
   if (!fresh || fresh === gone) return null;
   resolved = { release: fresh, at: Date.now() };
   await shareRelease(fresh);
   return fresh;
-}
+});
 
 /** The answer for one tile from one release's archive. Throws
- *  `ArchiveGone` if the release is no longer in the bucket. */
+ *  `ArchiveGone` if the release is no longer in the bucket.
+ *
+ *  A failed read drops the archive's wrapper: the pmtiles library keeps
+ *  the promise of each header and directory read, a rejected one too, so
+ *  an archive that failed a read once would fail every later request on
+ *  this isolate. The next request makes a new wrapper and reads again. */
 async function readTile(
   theme: string,
   release: string,
   match: { z: number; x: number; y: number },
 ): Promise<Produced> {
   const archive = getArchive(release, theme);
+  try {
+    return await readFrom(archive, release, match);
+  } catch (e) {
+    const key = `${release}/${theme}`;
+    if (archiveCache.get(key) === archive) archiveCache.delete(key);
+    throw e;
+  }
+}
+
+async function readFrom(
+  archive: Archive,
+  release: string,
+  match: { z: number; x: number; y: number },
+): Promise<Produced> {
   const t1 = Date.now();
   const header = await archive.pmtiles.getHeader();
   if (match.z < header.minZoom || match.z > header.maxZoom) {
@@ -449,7 +472,11 @@ export async function handleOvertureTile(
       return await readTile(theme, listed, match);
     } catch (e) {
       if (!(e instanceof ArchiveGone)) throw e;
-      const fresh = await replaceGoneRelease(listed);
+      // The listing is shared with other requests, so it must outlive this
+      // one if its client goes away.
+      const replacing = goneReleases.replacement(listed);
+      ctx.waitUntil(replacing);
+      const fresh = await replacing;
       if (!fresh) throw e;
       console.warn(`overture: ${listed} unreadable (${e.message}); serving ${fresh}`);
       return readTile(theme, fresh, match); // if this fails too, the failure is real

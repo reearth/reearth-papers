@@ -63,6 +63,39 @@ function rangeCacheKey(archiveUrl: string, offset: number, length: number, etag?
  *  has rolled out of the bucket. */
 export class ArchiveGone extends Error {}
 
+/** How long a listing that named no newer release is trusted. A 404 or 403
+ *  is not always a gone release: a theme's archive can be missing from a
+ *  release that is listed, and then every tile of it answers so. This
+ *  bounds those to one listing a minute per isolate. */
+export const GONE_RELIST_MS = 60 * 1000;
+
+/** What replaces a release the bucket no longer has, asked of `list` once
+ *  per isolate: requests that find the same release gone, together or
+ *  after the answer came, share one listing. `list` answers the newer
+ *  release, or null if there is none, and a null is asked again after
+ *  `GONE_RELIST_MS`. */
+export class GoneReleaseCheck {
+  readonly #list: (gone: string) => Promise<string | null>;
+  readonly #now: () => number;
+  #last: { gone: string; fresh: Promise<string | null>; until: number } | null = null;
+
+  constructor(list: (gone: string) => Promise<string | null>, now: () => number = Date.now) {
+    this.#list = list;
+    this.#now = now;
+  }
+
+  replacement(gone: string): Promise<string | null> {
+    if (this.#last?.gone === gone && this.#now() < this.#last.until) return this.#last.fresh;
+    const last = { gone, fresh: this.#list(gone), until: Infinity };
+    this.#last = last;
+    const settled = (fresh: string | null) => {
+      if (fresh === null) last.until = this.#now() + GONE_RELIST_MS;
+    };
+    last.fresh.then(settled, () => settled(null));
+    return last.fresh;
+  }
+}
+
 /** The headers of a tile answer that describe its bytes. A match also
  *  carries the edge's own (`age`, `date`, `cf-cache-status`) and the
  *  entry's TTL, and an `age` past the client's max-age would make the
@@ -92,21 +125,44 @@ export type Produced = TileBytes | Response;
 
 type Ctx = Pick<ExecutionContext, "waitUntil">;
 
-function keep(cache: Cache, ctx: Ctx, key: Request, response: Response): void {
-  // A clone shares the bytes; a second Response from them would copy them.
-  const stored = response.clone();
-  stored.headers.set("cache-control", `public, max-age=${EDGE_TTL_S}`);
-  stored.headers.delete("server-timing");
-  stored.headers.delete("x-cache");
-  ctx.waitUntil(cache.put(key, stored));
+/** `tile` as the miss it went out as, kept under `key` if it has bytes.
+ *
+ *  The answer streams the bytes, and the entry is made from them only once
+ *  the client has read them all. A Response made from a buffer is a copy
+ *  of it, and so is what a clone buffers while the edge write lags the
+ *  client, so either way of storing it alongside held the tile once more
+ *  at the peak. A client that goes away before the end stores nothing. */
+function sendAndKeep(cache: Cache, ctx: Ctx, key: Request, tile: TileBytes): Response {
+  const headers = new Headers(tile.headers);
+  headers.set("x-cache", "miss");
+  if (tile.bytes.byteLength === 0) return new Response(tile.bytes, { headers });
+  const { readable, writable } = new FixedLengthStream(tile.bytes.byteLength);
+  ctx.waitUntil(keepOnceSent(cache, key, tile, writable.getWriter()));
+  return new Response(readable, { headers });
 }
 
-/** `tile` as the miss it went out as, kept under `key` if it has bytes. */
-function sendAndKeep(cache: Cache, ctx: Ctx, key: Request, tile: TileBytes): Response {
-  const response = new Response(tile.bytes, { headers: tile.headers });
-  response.headers.set("x-cache", "miss");
-  if (tile.bytes.byteLength > 0) keep(cache, ctx, key, response);
-  return response;
+async function keepOnceSent(
+  cache: Cache,
+  key: Request,
+  tile: TileBytes,
+  writer: WritableStreamDefaultWriter<Uint8Array>,
+): Promise<void> {
+  try {
+    await writer.write(tile.bytes);
+    await writer.close();
+  } catch {
+    return;
+  }
+  await cache.put(key, edgeEntry(tile));
+}
+
+/** `tile` as the edge keeps it. A Response made from the bytes is a copy
+ *  of them. */
+function edgeEntry(tile: TileBytes): Response {
+  const headers = new Headers(tile.headers);
+  headers.set("cache-control", `public, max-age=${EDGE_TTL_S}`);
+  headers.delete("server-timing");
+  return new Response(tile.bytes, { headers });
 }
 
 function passOn(answer: Response): Response {
@@ -157,7 +213,7 @@ export async function deriveFromCachedTile(
   try {
     return derive(produced);
   } finally {
-    sendAndKeep(cache, ctx, key, produced);
+    if (produced.bytes.byteLength > 0) ctx.waitUntil(cache.put(key, edgeEntry(produced)));
   }
 }
 
