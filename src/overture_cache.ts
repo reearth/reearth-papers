@@ -206,7 +206,11 @@ export class ArchiveSource implements Source {
         // Before rethrowing: the library retries on this error by reading
         // the header again, and that read must not find the stale one.
         await Promise.all(
-          [...this.#unversionedKeys].map((url) => this.#cache.delete(url).catch(() => false)),
+          [...this.#unversionedKeys].map((url) =>
+            this.#cache
+              .delete(url)
+              .catch((e) => console.warn(`overture: range cache delete failed (${String(e)})`)),
+          ),
         );
       } else if (e instanceof Error && /^Bad response code: 40[34]$/.test(e.message)) {
         // FetchSource's only report of the status.
