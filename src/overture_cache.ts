@@ -60,26 +60,35 @@ function rangeCacheKey(archiveUrl: string, offset: number, length: number, etag?
  *  has rolled out of the bucket. */
 export class ArchiveGone extends Error {}
 
+/** How long a listing that named no newer release is trusted. A 404 or 403
+ *  is not always a gone release: a theme's archive can be missing from a
+ *  release that is listed, and then every tile of it answers so. This
+ *  bounds those to one listing a minute per isolate. */
+export const GONE_RELIST_MS = 60 * 1000;
+
 /** What replaces a release the bucket no longer has, asked of `list` once
  *  per isolate: requests that find the same release gone, together or
  *  after the answer came, share one listing. `list` answers the newer
- *  release, or null if there is none, and a null is not kept. */
+ *  release, or null if there is none, and a null is asked again after
+ *  `GONE_RELIST_MS`. */
 export class GoneReleaseCheck {
   readonly #list: (gone: string) => Promise<string | null>;
-  #last: { gone: string; fresh: Promise<string | null> } | null = null;
+  readonly #now: () => number;
+  #last: { gone: string; fresh: Promise<string | null>; until: number } | null = null;
 
-  constructor(list: (gone: string) => Promise<string | null>) {
+  constructor(list: (gone: string) => Promise<string | null>, now: () => number = Date.now) {
     this.#list = list;
+    this.#now = now;
   }
 
   replacement(gone: string): Promise<string | null> {
-    if (this.#last?.gone === gone) return this.#last.fresh;
-    const last = { gone, fresh: this.#list(gone) };
+    if (this.#last?.gone === gone && this.#now() < this.#last.until) return this.#last.fresh;
+    const last = { gone, fresh: this.#list(gone), until: Infinity };
     this.#last = last;
-    const forgetIfNone = (fresh: string | null) => {
-      if (fresh === null && this.#last === last) this.#last = null;
+    const settled = (fresh: string | null) => {
+      if (fresh === null) last.until = this.#now() + GONE_RELIST_MS;
     };
-    last.fresh.then(forgetIfNone, () => forgetIfNone(null));
+    last.fresh.then(settled, () => settled(null));
     return last.fresh;
   }
 }

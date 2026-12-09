@@ -324,13 +324,32 @@ const goneReleases = new GoneReleaseCheck(async (gone) => {
 });
 
 /** The answer for one tile from one release's archive. Throws
- *  `ArchiveGone` if the release is no longer in the bucket. */
+ *  `ArchiveGone` if the release is no longer in the bucket.
+ *
+ *  A failed read drops the archive's wrapper: the pmtiles library keeps
+ *  the promise of each header and directory read, a rejected one too, so
+ *  an archive that failed a read once would fail every later request on
+ *  this isolate. The next request makes a new wrapper and reads again. */
 async function readTile(
   theme: string,
   release: string,
   match: { z: number; x: number; y: number },
 ): Promise<Produced> {
   const archive = getArchive(release, theme);
+  try {
+    return await readFrom(archive, release, match);
+  } catch (e) {
+    const key = `${release}/${theme}`;
+    if (archiveCache.get(key) === archive) archiveCache.delete(key);
+    throw e;
+  }
+}
+
+async function readFrom(
+  archive: Archive,
+  release: string,
+  match: { z: number; x: number; y: number },
+): Promise<Produced> {
   const t1 = Date.now();
   const header = await archive.pmtiles.getHeader();
   if (match.z < header.minZoom || match.z > header.maxZoom) {
