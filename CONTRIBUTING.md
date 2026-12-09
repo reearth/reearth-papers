@@ -562,11 +562,12 @@ release and put that release at the edge. To start the whole cache
 afresh, bump the `v1` in `CACHE_ORIGIN` in `src/overture_cache.ts` and
 deploy; the old entries are no longer looked up and age out. The cache
 is per colo, so the first request for a tile in each colo still reads
-the bucket. `x-papers-cache` says `hit` or `miss`, and `server-timing`
-splits a miss into the release lookup (`release`), the header and root
-directory (`header`), the leaf directories (`dir`) and the tile's bytes
-(`tile`). `node scripts/overture-cache-check.mjs --base=...` checks a
-running worker.
+the bucket. `x-cache` says `edge-hit` or `miss`, as on the render
+routes, and `server-timing` splits a miss into the release lookup
+(`release`), the header and root directory (`header`), the leaf
+directories (`dir`) and the tile's bytes (`tile`).
+`node scripts/overture-cache-check.mjs --base=...` checks a running
+worker.
 
 A tile is held once on a miss: the bytes the archive read returned go
 into one `Response`, and the entry stored at the edge is a `clone()` of

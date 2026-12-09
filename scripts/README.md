@@ -47,7 +47,7 @@ node scripts/overture-release.mjs [--bump] [--json]
 Checks the edge cache in front of the `/overture_*` routes against a
 running worker, local or deployed. A random central-Tokyo buildings tile
 is asked for twice, the second time with a cache-buster query, a cookie
-and forwarding headers: it must come back `x-papers-cache: hit` with the
+and forwarding headers: it must come back `x-cache: edge-hit` with the
 same bytes, since none of those may reach the cache key. A 404 (zoom the
 archive lacks), a 204 (tile it lacks) and a 500 (tile that cannot exist)
 are each asked for twice and must never come from the cache. Exits
