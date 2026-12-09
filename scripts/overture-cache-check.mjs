@@ -41,7 +41,7 @@ async function get(path, headers = {}) {
   const body = Buffer.from(await res.arrayBuffer());
   return {
     status: res.status,
-    cache: res.headers.get("x-papers-cache"),
+    cache: res.headers.get("x-cache"),
     timing: res.headers.get("server-timing"),
     sha: createHash("sha256").update(body).digest("hex").slice(0, 16),
     bytes: body.length,
@@ -73,7 +73,7 @@ if (first.status !== 200 || first.bytes === 0) fail("first ask", `expected a 200
 else if (first.cache !== "miss") fail("first ask", `expected a miss on a random tile, got ${first.cache}`);
 else ok("first ask is a miss");
 
-if (second.cache !== "hit") fail("second ask", `query and headers changed the entry: ${show(second)}`);
+if (second.cache !== "edge-hit") fail("second ask", `query and headers changed the entry: ${show(second)}`);
 else if (second.sha !== first.sha) fail("second ask", `bytes differ (${first.sha} vs ${second.sha})`);
 else ok("second ask, with query, cookie and forwarding headers, is a hit with the same bytes");
 
@@ -94,7 +94,7 @@ console.log(`        full places tile:   ${show(fullPlaces)}`);
 
 if (slimFirst.status !== 200 || slimFirst.bytes === 0 || slimFirst.cache !== "miss") {
   fail("slim first ask", `expected a 200 miss, got ${show(slimFirst)}`);
-} else if (slimSecond.cache !== "hit" || slimSecond.sha !== slimFirst.sha) {
+} else if (slimSecond.cache !== "edge-hit" || slimSecond.sha !== slimFirst.sha) {
   fail("slim second ask", `query and headers changed the entry: ${show(slimSecond)}`);
 } else if (fullPlaces.status !== 200 || fullPlaces.bytes <= slimFirst.bytes) {
   fail("slim is smaller", `full ${show(fullPlaces)} against slim ${slimFirst.bytes} B`);
@@ -112,7 +112,7 @@ for (const [label, path, status] of [
   const b = await get(path);
   if (a.status !== status || b.status !== status) {
     fail(label, `expected ${status} twice, got ${a.status} then ${b.status}`);
-  } else if (b.cache === "hit") {
+  } else if (b.cache === "edge-hit") {
     fail(label, `a ${status} was answered from the cache`);
   } else {
     ok(`${label}: ${status} twice, never from the cache`);

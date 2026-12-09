@@ -562,11 +562,22 @@ release and put that release at the edge. To start the whole cache
 afresh, bump the `v1` in `CACHE_ORIGIN` in `src/overture_cache.ts` and
 deploy; the old entries are no longer looked up and age out. The cache
 is per colo, so the first request for a tile in each colo still reads
-the bucket. `x-papers-cache` says `hit` or `miss`, and `server-timing`
-splits a miss into the release lookup (`release`), the header and root
-directory (`header`), the leaf directories (`dir`) and the tile's bytes
-(`tile`). `node scripts/overture-cache-check.mjs --base=...` checks a
-running worker.
+the bucket. `x-cache` says `edge-hit` or `miss`, as on the render
+routes, and `server-timing` splits a miss into the release lookup
+(`release`), the header and root directory (`header`), the leaf
+directories (`dir`) and the tile's bytes (`tile`).
+`node scripts/overture-cache-check.mjs --base=...` checks a running
+worker.
+
+A tile is held once on a miss: the bytes the archive read returned go
+into one `Response`, and the entry stored at the edge is a `clone()` of
+it. Each `Response` made from a buffer is a copy of it and a clone is
+not, so a second `Response` from the same bytes, or reading them back
+out of one, costs the tile again. `node scripts/overture-tile-memory.mjs`
+measures the route on a 40 MB tile: workerd holds 120 MiB above its
+baseline while the answer and the stored entry are both alive, against
+239 MiB when each was its own copy. Reading the tile from the bucket
+costs the same either way and is most of the 120.
 
 **`/overture_places_slim` is cut from the places tile, not read on its
 own.** A city-centre places tile is 3 to 39 MB, and about 70% of that is
@@ -597,9 +608,8 @@ The 40 MiB bound comes from the Worker's 128 MB. The cut holds the full
 tile, its output, and one integer per key and per value of a layer: its
 features are read again on each pass, never kept. On the 45 MB tile that
 `node scripts/mvt-cut-memory.mjs` builds, that is 2.2 MB of tables and
-4 MB of JS heap. Each `Response` made from a buffer is a copy of it and
-a `clone()` is not, so a tile goes into one `Response`, which is cloned
-to store it, and the full tile is stored only after the cut. A slim
+4 MB of JS heap. A tile goes into one `Response`, cloned to store it
+(above), and the full tile is stored only after the cut. A slim
 request that misses both entries then peaks at the full tile twice (the
 tile and the copy being stored) plus the slim tile: about 90 MB for the
 largest of ten city tiles measured (39.2 MB, its slim tile 29% of that),

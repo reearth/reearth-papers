@@ -93,7 +93,7 @@ async function read(isolate, p) {
   const res = await isolate.get(p);
   return {
     status: res.status,
-    cache: res.headers.get("x-papers-cache"),
+    cache: res.headers.get("x-cache"),
     release: res.headers.get("x-overture-release"),
     type: res.headers.get("content-type"),
     body: new Uint8Array(await res.arrayBuffer()),
@@ -117,7 +117,7 @@ test("the slim tile is the full one without the dropped fields, and is kept", as
 
   b.requests.length = 0;
   const second = await read(await colo.isolate(), path("overture_places_slim", T1));
-  assert.deepEqual([second.status, second.cache], [200, "hit"]);
+  assert.deepEqual([second.status, second.cache], [200, "edge-hit"]);
   assert.deepEqual(second.body, first.body);
   assert.deepEqual(b.requests, [], "nothing read from the bucket");
 });
@@ -138,7 +138,7 @@ test("the full route still answers the archive's bytes, and a slim ask after it 
   assert.deepEqual(b.requests, [], "cut from the full tile at the edge");
 
   const again = await read(await colo.isolate(), path("overture_places", T1));
-  assert.deepEqual([again.cache, again.body], ["hit", full]);
+  assert.deepEqual([again.cache, again.body], ["edge-hit", full]);
 });
 
 test("a malformed upstream tile is a 502 every time: the full tile is kept, no slim entry is", async (t) => {
@@ -153,7 +153,7 @@ test("a malformed upstream tile is a 502 every time: the full tile is kept, no s
   assert.equal(await isolate.edgeEntry(slimKey(BROKEN)), null);
   b.requests.length = 0;
   const kept = await read(isolate, path("overture_places", BROKEN));
-  assert.deepEqual([kept.status, kept.cache, kept.body], [200, "hit", broken], "the full route serves the archive's bytes");
+  assert.deepEqual([kept.status, kept.cache, kept.body], [200, "edge-hit", broken], "the full route serves the archive's bytes");
   assert.deepEqual(b.requests, []);
   const good = await read(isolate, path("overture_places_slim", T1));
   assert.equal(good.status, 200, "the isolate still serves other tiles");
@@ -187,7 +187,7 @@ test("a slim tile cut from a full one at the edge carries the tile's headers, no
     "x-entry-only": "1",
   });
 
-  for (const want of ["miss", "hit"]) {
+  for (const want of ["miss", "edge-hit"]) {
     const res = await isolate.get(path("overture_places_slim", T1));
     await res.arrayBuffer();
     assert.equal(res.status, 200);
@@ -200,7 +200,7 @@ test("a slim tile cut from a full one at the edge carries the tile's headers, no
       "content-type": "application/vnd.mapbox-vector-tile",
       "x-attribution": "Overture",
       "x-overture-release": RELEASE,
-      "x-papers-cache": want,
+      "x-cache": want,
     });
   }
   // Reading an entry back adds the edge's `age` and `cf-cache-status`
@@ -208,7 +208,7 @@ test("a slim tile cut from a full one at the edge carries the tile's headers, no
   const stored = await isolate.edgeEntryHeaders(slimKey(T1));
   assert.ok(Number(stored.age) < 90000, `age ${stored.age} is the slim entry's own`);
   assert.notEqual(stored.date, "Mon, 01 Jan 2024 00:00:00 GMT");
-  for (const name of ["x-entry-only", "server-timing", "x-papers-cache"]) {
+  for (const name of ["x-entry-only", "server-timing", "x-cache"]) {
     assert.equal(stored[name], undefined, `${name} is not in the slim entry`);
   }
 });

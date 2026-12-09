@@ -36,7 +36,7 @@ async function read(isolate, tile, headers) {
   const res = await isolate.get(path(tile), headers);
   return {
     status: res.status,
-    cache: res.headers.get("x-papers-cache"),
+    cache: res.headers.get("x-cache"),
     release: res.headers.get("x-overture-release"),
     timing: res.headers.get("server-timing"),
     body: [...new Uint8Array(await res.arrayBuffer())],
@@ -55,7 +55,7 @@ test("a tile is read from the bucket once per colo, then answered from the edge"
 
   bucket.requests.length = 0;
   const second = await read(await colo.isolate(), T1);
-  assert.deepEqual([second.status, second.cache, second.release, second.body], [200, "hit", OLD, [1, 1]]);
+  assert.deepEqual([second.status, second.cache, second.release, second.body], [200, "edge-hit", OLD, [1, 1]]);
   assert.deepEqual(bucket.requests, [], "nothing read from the bucket");
 });
 

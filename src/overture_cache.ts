@@ -97,21 +97,21 @@ function keep(cache: Cache, ctx: Ctx, key: Request, response: Response): void {
   const stored = response.clone();
   stored.headers.set("cache-control", `public, max-age=${EDGE_TTL_S}`);
   stored.headers.delete("server-timing");
-  stored.headers.delete("x-papers-cache");
+  stored.headers.delete("x-cache");
   ctx.waitUntil(cache.put(key, stored));
 }
 
 /** `tile` as the miss it went out as, kept under `key` if it has bytes. */
 function sendAndKeep(cache: Cache, ctx: Ctx, key: Request, tile: TileBytes): Response {
   const response = new Response(tile.bytes, { headers: tile.headers });
-  response.headers.set("x-papers-cache", "miss");
+  response.headers.set("x-cache", "miss");
   if (tile.bytes.byteLength > 0) keep(cache, ctx, key, response);
   return response;
 }
 
 function passOn(answer: Response): Response {
   const response = new Response(answer.body, answer);
-  response.headers.set("x-papers-cache", "miss");
+  response.headers.set("x-cache", "miss");
   return response;
 }
 
@@ -121,7 +121,8 @@ function passOn(answer: Response): Response {
  *  Only a tile with bytes is stored. Errors (thrown or answered), the 204
  *  for a tile the archive doesn't have and the 404 for a zoom it doesn't
  *  carry all go out as they are and are produced again next time.
- *  `x-papers-cache` says which way the answer came. */
+ *  `x-cache` says which way the answer came, `edge-hit` or `miss`, as it
+ *  does on the render routes. */
 export async function serveCachedTile(
   cache: Cache,
   ctx: Ctx,
@@ -131,7 +132,7 @@ export async function serveCachedTile(
   const hit = await cache.match(key);
   if (hit) {
     const headers = tileHeaders(hit.headers);
-    headers.set("x-papers-cache", "hit");
+    headers.set("x-cache", "edge-hit");
     return new Response(hit.body, { headers });
   }
   const produced = await produce();
