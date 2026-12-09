@@ -60,6 +60,24 @@ node scripts/overture-cache-check.mjs [--base=http://127.0.0.1:8787]
 Against the deployed worker both asks have to reach the same colo, which
 they do from one machine; the Cache API is per colo.
 
+## mvt-cut-memory.mjs
+
+Measures the JS heap that cutting the slim places fields from a tile
+takes (`keepProperties` in `src/mvt_properties.ts`). It builds two
+synthetic places tiles, the same on every run: 50,000 features of about
+45 MB, and 200,000 small features of about 65 MB. For each it finds by
+bisection the smallest `--max-old-space-size` at which a child node
+cuts the tile, and the smallest at which it only reads it; the
+difference is the cut's own heap. Takes a few minutes, reads nothing
+from the network.
+
+```
+node scripts/mvt-cut-memory.mjs [--module=src/mvt_properties.ts] [--sizes]
+```
+
+`--module` measures another copy of the file, such as an older commit's;
+`--sizes` prints the tiles' sizes and stops.
+
 ## overture-tile-memory.mjs
 
 Measures how much memory workerd holds while an `/overture_*` route

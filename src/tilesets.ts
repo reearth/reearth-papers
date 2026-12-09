@@ -72,6 +72,9 @@ export interface VectorLayerInfo {
   description: string;
   minzoom: number;
   geometry: "polygon" | "line" | "point";
+  /** TileJSON `fields`: each property the layer's features carry, with its
+   *  type. Only where the server decides them; otherwise left empty. */
+  fields?: Readonly<Record<string, string>>;
 }
 
 export interface TileCoords {
@@ -217,8 +220,8 @@ const SPECS: readonly TilesetSpec[] = [
       },
     }),
   ),
-  // Overture Maps vector — one themed tileset per OVERTURE_TILESETS
-  // entry (base, buildings, places, transportation, divisions). Unlike
+  // Overture Maps vector — one tileset per OVERTURE_TILESETS entry (base,
+  // buildings, places, transportation, divisions, and places slim). Unlike
   // the entries above, these are *not* R2-backed: the handler range-reads
   // Overture's official PMTiles straight from S3 (see overture.ts). No
   // `source` (the archive lives off our origin) and no `styleJson` (the
@@ -238,12 +241,13 @@ const SPECS: readonly TilesetSpec[] = [
       maxzoom: d.maxzoom,
       // Range-read from Overture's S3 on demand; we mirror nothing.
       proxy: true,
-      handleTile: (_request, _env, ctx, coords) => handleOvertureTile(ctx, d.theme, coords),
+      handleTile: (_request, _env, ctx, coords) => handleOvertureTile(ctx, d, coords),
       vectorLayers: d.layers.map((l) => ({
         id: l.id,
         description: l.description,
         minzoom: l.minzoom,
         geometry: l.geometry,
+        ...(d.variant ? { fields: d.variant.fields } : {}),
       })),
     }),
   ),

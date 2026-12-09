@@ -141,7 +141,7 @@ export function handleTilesetTilejson(request: Request, def: TilesetDef): Respon
             maxzoom: def.maxzoom,
             // Non-standard hint consumed by the viewer's inspector.
             geometry: l.geometry,
-            fields: {},
+            fields: l.fields ?? {},
           })),
         }
       : {}),

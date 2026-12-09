@@ -592,6 +592,48 @@ at 157.3 MiB. The rest of the gap to `origin/main` is not the store: with
 the store taken out the peak was 118.8 to 119.0 MiB. Reading the tile
 from the bucket costs the same on every side and is most of the 116.
 
+**`/overture_places_slim` is cut from the places tile, not read on its
+own.** A city-centre places tile is 3 to 39 MB, and about 70% of that is
+four properties a map does not draw: `sources` (Overture's provenance per
+property), `phones`, `emails` and `socials`. The slim tileset keeps only
+the fields listed in `PLACES_SLIM` in `src/overture.ts` (`id`, `version`,
+`@name`, `names`, `basic_category`, `taxonomy`, `confidence`,
+`operating_status`, `addresses`, `websites`, `brand`), so any other
+property, including one a later release adds, is dropped; its TileJSON
+names them in `fields`. A slim tile is cut from the full one, taken from
+the edge when it is there, and kept at the edge under its own key (the
+variant's name beside the theme), so the cut runs once per tile per colo
+and the bucket is read once for both. The cut works on the protobuf
+directly (`src/mvt_properties.ts`): geometry, ids and kept values are
+copied as the bytes they were. Which fields a variant keeps is fixed by
+the server: a field list from the query string would be a cache key a
+caller could split.
+
+A slim tile is the cut's output and nothing else from the full one: its
+headers are the tile's own (`content-type`, the release, the attribution,
+the client TTL), never the edge's `age` or `cf-cache-status`. A tile the
+cut cannot read is a 502, and so is a full tile over
+`MAX_CUT_SOURCE_BYTES` (40 MiB). Either way the full tile is still kept
+under its own key, since the full route serves those bytes regardless,
+and nothing is kept under the slim key, so the next ask answers the same.
+
+The 40 MiB bound comes from the Worker's 128 MB. The cut holds the full
+tile, its output, and one integer per key and per value of a layer: its
+features are read again on each pass, never kept. On the 45 MB tile that
+`node scripts/mvt-cut-memory.mjs` builds, that is 2.2 MB of tables and
+4 MB of JS heap. The full tile is stored only after the cut, from its
+bytes, which is a copy of them; the slim tile goes out and is stored as
+any tile is (above). A slim request that misses both entries then peaks
+at the full tile twice (the tile and the copy being stored) plus the
+slim tile: about 90 MB for the largest of ten city tiles measured
+(39.2 MB, its slim tile 29% of that), and about 96 MB at the bound.
+Reading and decompressing the full tile comes first and costs the full
+route the same. `node scripts/overture-tile-memory.mjs
+--path=/overture_places_slim/14/14552/6451` puts that at 129.4 MiB above
+workerd's baseline at the peak on a 38 MiB tile (median of three, 129.1
+to 129.8; 129.3 MiB while the answer was unread), against 170.9 MiB
+(132.7 to 171.5) when each answer was stored as a `clone()`.
+
 `OVERTURE_RELEASE` is still in the file, but only as the release its
 layer metadata was read from (and the fallback if the bucket can't be
 listed). That metadata does drift — `building`'s minzoom went 6 → 4 in

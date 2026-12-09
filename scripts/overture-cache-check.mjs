@@ -6,6 +6,9 @@
 //   - A tile asked for twice is a miss, then a hit with the same bytes,
 //     and the second ask carries a query string, a cookie and forwarding
 //     headers, none of which may reach the cache key.
+//   - A slim places tile asked for twice is a miss, then a hit, though the
+//     second ask names fields in its query, and it is smaller than the
+//     full tile.
 //   - A zoom the archive doesn't carry (404), a tile it doesn't have (204)
 //     and a tile that cannot exist (500) are never answered from the cache.
 //
@@ -73,6 +76,31 @@ else ok("first ask is a miss");
 if (second.cache !== "edge-hit") fail("second ask", `query and headers changed the entry: ${show(second)}`);
 else if (second.sha !== first.sha) fail("second ask", `bytes differ (${first.sha} vs ${second.sha})`);
 else ok("second ask, with query, cookie and forwarding headers, is a hit with the same bytes");
+
+// Central Miami at z14, where every tile has places.
+const px = 4542 + Math.floor(Math.random() * 4);
+const py = 6975 + Math.floor(Math.random() * 3);
+const slimTile = `/overture_places_slim/14/${px}/${py}.mvt`;
+const slimFirst = await get(slimTile);
+console.log(`        ${slimTile} first:  ${show(slimFirst)}`);
+await new Promise((r) => setTimeout(r, 1000));
+const slimSecond = await get(`${slimTile}?fields=sources,phones&cache-buster=${Date.now()}`, {
+  cookie: "session=not-a-cache-key",
+  "x-forwarded-host": "attacker.example",
+});
+console.log(`        ${slimTile} second: ${show(slimSecond)}`);
+const fullPlaces = await get(`/overture_places/14/${px}/${py}.mvt`);
+console.log(`        full places tile:   ${show(fullPlaces)}`);
+
+if (slimFirst.status !== 200 || slimFirst.bytes === 0 || slimFirst.cache !== "miss") {
+  fail("slim first ask", `expected a 200 miss, got ${show(slimFirst)}`);
+} else if (slimSecond.cache !== "edge-hit" || slimSecond.sha !== slimFirst.sha) {
+  fail("slim second ask", `query and headers changed the entry: ${show(slimSecond)}`);
+} else if (fullPlaces.status !== 200 || fullPlaces.bytes <= slimFirst.bytes) {
+  fail("slim is smaller", `full ${show(fullPlaces)} against slim ${slimFirst.bytes} B`);
+} else {
+  ok(`slim places: a miss, then a hit with query and headers; ${slimFirst.bytes} of ${fullPlaces.bytes} B`);
+}
 
 for (const [label, path, status] of [
   ["zoom the archive lacks", "/overture_divisions/13/7276/3225.mvt", 404],

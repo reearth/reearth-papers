@@ -34,10 +34,12 @@ const UNVERSIONED_TTL_S = 60 * 60;
 export const TILE_CACHE_CONTROL = "public, max-age=3600, stale-while-revalidate=86400";
 
 /** One tile of one theme's archive in one release: everything that decides
- *  its bytes. `theme` comes from the tileset registry and z/x/y from the
- *  route's digit groups. */
+ *  its bytes. `theme` and `variant` come from the tileset registry and
+ *  z/x/y from the route's digit groups. */
 export interface TileAddress {
   theme: string;
+  /** The variant's name, for a tile cut from the theme's (see overture.ts). */
+  variant?: string;
   release: string;
   z: number;
   x: number;
@@ -45,7 +47,8 @@ export interface TileAddress {
 }
 
 export function tileCacheKey(a: TileAddress): Request {
-  return new Request(`${CACHE_ORIGIN}/tile/${a.release}/${a.theme}/${a.z}/${a.x}/${a.y}.mvt`);
+  const tileset = a.variant ? `${a.theme}/${a.variant}` : a.theme;
+  return new Request(`${CACHE_ORIGIN}/tile/${a.release}/${tileset}/${a.z}/${a.x}/${a.y}.mvt`);
 }
 
 export const RELEASE_CACHE_KEY = `${CACHE_ORIGIN}/release`;
@@ -117,7 +120,7 @@ export interface TileBytes {
 }
 
 /** What makes a tile: the tile, or an answer that is not one (a 204, a
- *  404), which goes out as it is and is never stored. */
+ *  404, a 502), which goes out as it is and is never stored. */
 export type Produced = TileBytes | Response;
 
 type Ctx = Pick<ExecutionContext, "waitUntil">;
@@ -150,10 +153,16 @@ async function keepOnceSent(
   } catch {
     return;
   }
+  await cache.put(key, edgeEntry(tile));
+}
+
+/** `tile` as the edge keeps it. A Response made from the bytes is a copy
+ *  of them. */
+function edgeEntry(tile: TileBytes): Response {
   const headers = new Headers(tile.headers);
   headers.set("cache-control", `public, max-age=${EDGE_TTL_S}`);
   headers.delete("server-timing");
-  await cache.put(key, new Response(tile.bytes, { headers }));
+  return new Response(tile.bytes, { headers });
 }
 
 function passOn(answer: Response): Response {
@@ -184,6 +193,28 @@ export async function serveCachedTile(
   }
   const produced = await produce();
   return produced instanceof Response ? passOn(produced) : sendAndKeep(cache, ctx, key, produced);
+}
+
+/** `derive` of `key`'s tile, which comes from the edge or from `produce`
+ *  and is then kept as `serveCachedTile` would keep it, whatever `derive`
+ *  answers. It is kept after `derive` has run, so the copy the store makes
+ *  is not alive beside `derive`'s work. */
+export async function deriveFromCachedTile(
+  cache: Cache,
+  ctx: Ctx,
+  key: Request,
+  produce: () => Promise<Produced>,
+  derive: (tile: TileBytes) => Produced,
+): Promise<Produced> {
+  const hit = await cache.match(key);
+  if (hit) return derive({ bytes: new Uint8Array(await hit.arrayBuffer()), headers: tileHeaders(hit.headers) });
+  const produced = await produce();
+  if (produced instanceof Response) return produced;
+  try {
+    return derive(produced);
+  } finally {
+    if (produced.bytes.byteLength > 0) ctx.waitUntil(cache.put(key, edgeEntry(produced)));
+  }
 }
 
 /** Wraps an archive's `FetchSource` so its header and directory reads go
